@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createMockRig } from './mockRig';
+import { createMockRig, isStaleUnmodifiedDemoRig } from './mockRig';
 import {
   buildNodeTopologySummary,
   resolveBusName,
@@ -16,8 +16,8 @@ describe('RigDocument schema & helpers', () => {
     const res = validateRigDocument(rig);
     expect(res.valid).toBe(true);
     expect(res.issues).toEqual([]);
-    expect(rig.nodes.length).toBe(7);
-    expect(rig.trunks.length).toBe(6);
+    expect(rig.nodes.length).toBe(8);
+    expect(rig.trunks.length).toBe(8);
   });
 
   it('catches invalid rig documents with missing endpoints or bad version', () => {
@@ -107,6 +107,50 @@ describe('RigDocument schema & helpers', () => {
     expect(trace.activeTrunkIds).toContain('trunk-aes50-a');
   });
 
+  it('traces Vox 6 Bus 13 multi-hop through AES50-B DL32 to IEM Rack (and back)', () => {
+    const rig = createMockRig();
+    const busTrace = traceSignal(rig, {
+      type: 'bus',
+      nodeId: 'stage-wing',
+      busKind: 'bus',
+      busIndex: 13,
+      busId: 'stage-wing:bus:13',
+    });
+
+    expect(busTrace.activeBusIds).toContain('stage-wing:bus:13');
+    expect(busTrace.activeNodeIds).toContain('stage-wing');
+    expect(busTrace.activeNodeIds).toContain('dl32-b');
+    expect(busTrace.activeNodeIds).toContain('iem-rack');
+    expect(busTrace.activeTrunkIds).toContain('trunk-aes50-b');
+    expect(busTrace.activeTrunkIds).toContain('trunk-dl32b-iem');
+
+    const reverseTrace = traceSignal(rig, {
+      type: 'channel',
+      nodeId: 'iem-rack',
+      portDirection: 'in',
+      group: 'ANALOG',
+      slot: 1,
+      channelId: 'iem-rack:in:ANALOG:1',
+    });
+    expect(reverseTrace.activeNodeIds).toContain('iem-rack');
+    expect(reverseTrace.activeNodeIds).toContain('dl32-b');
+    expect(reverseTrace.activeNodeIds).toContain('stage-wing');
+    expect(reverseTrace.activeBusIds).toContain('stage-wing:bus:13');
+  });
+
+  it('detects untouched legacy demo rigs cleanly without touching user-edited rigs', () => {
+    const current = createMockRig();
+    expect(isStaleUnmodifiedDemoRig(current)).toBe(false);
+
+    const legacyUntouched = { ...current, updatedAt: '2026-11-25T19:00:00.000Z' };
+    expect(isStaleUnmodifiedDemoRig(legacyUntouched)).toBe(true);
+    expect(isStaleUnmodifiedDemoRig(legacyUntouched, { baselineCount: 1 })).toBe(false);
+    expect(isStaleUnmodifiedDemoRig(legacyUntouched, { stagedPatchCount: 1 })).toBe(false);
+
+    const legacyEdited = { ...legacyUntouched, updatedAt: '2026-11-27T14:22:00.000Z' };
+    expect(isStaleUnmodifiedDemoRig(legacyEdited)).toBe(false);
+  });
+
   it('supports global search across labels, +48V, cable tags, and mix buses', () => {
     const rig = createMockRig();
     const phantomHits = searchRig(rig, '+48V');
@@ -125,9 +169,11 @@ describe('RigDocument schema & helpers', () => {
     expect(hubSummary.role).toBe('hub');
     expect(hubSummary.statusText).toBe('48kHz MASTER');
     expect(hubSummary.sheetRef).toBe('§2–3');
-    expect(hubSummary.rows.map((r) => r.left)).toEqual(['AES50-A', 'LOCAL', 'AES50-C']);
+    expect(hubSummary.rows.map((r) => r.left)).toEqual(['AES50-A', 'AES50-B', 'LOCAL', 'AES50-C']);
     expect(hubSummary.rows[0].right).toContain('32 in');
     expect(hubSummary.rows[0].right).toContain('16 out');
+    expect(hubSummary.rows[1].right).toContain('1 in');
+    expect(hubSummary.rows[1].right).toContain('8 out');
 
     const dl32 = rig.nodes.find((n) => n.id === 'dl32-stage')!;
     const sourceSummary = buildNodeTopologySummary(rig, dl32);
@@ -139,9 +185,10 @@ describe('RigDocument schema & helpers', () => {
     const iemRack = rig.nodes.find((n) => n.id === 'iem-rack')!;
     const destSummary = buildNodeTopologySummary(rig, iemRack);
     expect(destSummary.role).toBe('dest');
-    expect(destSummary.statusText).toBe('4× STEREO');
+    expect(destSummary.statusText).toBe('8× STEREO');
     expect(destSummary.sheetRef).toBe('§4');
     expect(destSummary.rows).toHaveLength(4);
     expect(destSummary.rows[0]).toMatchObject({ left: 'LCL 1–2', right: 'IEM 1 (ST)' });
+    expect(destSummary.rows[3].left).toBe('+5 MORE');
   });
 });

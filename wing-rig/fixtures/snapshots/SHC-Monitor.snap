@@ -300,7 +300,7 @@
           },
           "7": {
             "mode": "M",
-            "g": 0,
+            "g": 27.5,
             "vph": false,
             "mute": false,
             "pol": false,
@@ -1236,7 +1236,7 @@
         "B": {
           "1": {
             "mode": "M",
-            "g": 0,
+            "g": 30,
             "vph": false,
             "mute": false,
             "pol": false,
@@ -5495,36 +5495,36 @@
         },
         "B": {
           "1": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 25
           },
           "2": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 26
           },
           "3": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 27
           },
           "4": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 28
           },
           "5": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 29
           },
           "6": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 30
           },
           "7": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 31
           },
           "8": {
-            "grp": "OFF",
-            "in": 1
+            "grp": "BUS",
+            "in": 32
           },
           "9": {
             "grp": "OFF",
@@ -6911,7 +6911,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -6.20000124,
+            "lvl": -5.906937122,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -6919,7 +6919,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -12.90000153,
+            "lvl": -9.700000763,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -6927,7 +6927,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -15.64977646,
+            "lvl": -9.79999733,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -6998,16 +6998,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -7109,7 +7109,7 @@
             "srcauto": false,
             "altsrc": false,
             "inv": false,
-            "trim": -9.399999619,
+            "trim": -9.599999428,
             "bal": 0,
             "dlymode": "M",
             "dly": 0.100000001,
@@ -7139,7 +7139,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -15.19999981,
+        "fdr": -15.40000153,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -7262,7 +7262,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10,
+            "lvl": -6.258232594,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -7270,7 +7270,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -8.999998093,
+            "lvl": -9.600000381,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -7286,7 +7286,7 @@
           },
           "5": {
             "on": true,
-            "lvl": -2.100000381,
+            "lvl": 3.461620808,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -7349,16 +7349,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -7613,7 +7613,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10,
+            "lvl": -5.83959341,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -7637,7 +7637,7 @@
           },
           "5": {
             "on": true,
-            "lvl": -3.199999332,
+            "lvl": -2.929651737,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -7700,16 +7700,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -7963,7 +7963,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10.90000153,
+            "lvl": -4.874527454,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8050,16 +8050,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -8313,7 +8313,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -9.399997711,
+            "lvl": -5.460352898,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8321,7 +8321,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -9.79999733,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8329,7 +8329,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -9.600000381,
+            "lvl": -10.5,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8337,7 +8337,7 @@
           },
           "5": {
             "on": true,
-            "lvl": -6.799998283,
+            "lvl": -5.599999428,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -8400,16 +8400,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -8541,7 +8541,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -13.29999924,
+        "fdr": -12.09999847,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -8582,15 +8582,15 @@
           "on": true,
           "mdl": "STD",
           "mix": 100,
-          "lg": 4.100000381,
-          "lf": 124.3884277,
+          "lg": 5.000000477,
+          "lf": 135.6063538,
           "lq": 0.997970223,
           "leq": "SHV",
-          "1g": 0,
-          "1f": 202.8990479,
+          "1g": -5.5,
+          "1f": 366.0412292,
           "1q": 0.997970223,
-          "2g": 0,
-          "2f": 601.3883667,
+          "2g": 1.900000215,
+          "2f": 1016.904053,
           "2q": 0.997970223,
           "3g": 0,
           "3f": 1499.78833,
@@ -8598,8 +8598,8 @@
           "4g": 3.900000334,
           "4f": 2088.237793,
           "4q": 0.997970223,
-          "hg": 0,
-          "hf": 9194.540039,
+          "hg": 3.500000238,
+          "hf": 4350.408203,
           "hq": 0.997970223,
           "heq": "SHV"
         },
@@ -8656,7 +8656,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": -10,
+            "lvl": -3.499999046,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8664,7 +8664,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -1.762163639,
+            "lvl": -9.246227264,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8680,7 +8680,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -6.499998569,
+            "lvl": -10.40000153,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8688,7 +8688,7 @@
           },
           "5": {
             "on": true,
-            "lvl": 8.400001526,
+            "lvl": 9.000000954,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8696,7 +8696,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -1.899998188,
+            "lvl": -8.915330887,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -8720,7 +8720,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -2.389731407,
+            "lvl": -2.400000095,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -8751,16 +8751,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -8892,7 +8892,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -13.56327534,
+        "fdr": -13.29999924,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -9009,7 +9009,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 1.800000668,
+            "lvl": -3.499999046,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -9017,7 +9017,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -9.166248322,
+            "lvl": -6.919462681,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -9025,7 +9025,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -9.79999733,
+            "lvl": -9.200000763,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9033,15 +9033,15 @@
           },
           "4": {
             "on": true,
-            "lvl": -4.67566967,
+            "lvl": -11.70000076,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "5": {
             "on": true,
-            "lvl": 4.700000286,
+            "lvl": 6.32884264,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9049,7 +9049,7 @@
           },
           "6": {
             "on": true,
-            "lvl": 2.59999752,
+            "lvl": 4.33660984,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9073,7 +9073,7 @@
           },
           "9": {
             "on": true,
-            "lvl": 0.499999523,
+            "lvl": -1.29999876,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9089,7 +9089,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -5,
+            "lvl": -3.79999876,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9105,15 +9105,15 @@
           },
           "13": {
             "on": true,
-            "lvl": -144,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -9245,7 +9245,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -28.54568863,
+        "fdr": -24.70000076,
         "pan": 48,
         "wid": 100,
         "solosafe": false,
@@ -9362,7 +9362,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": -2.5,
+            "lvl": -7.149748802,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9370,7 +9370,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -2.894575596,
+            "lvl": -12.21401691,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9378,7 +9378,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -9.899999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9386,7 +9386,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -6.861629486,
+            "lvl": -7.344791889,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -9394,7 +9394,7 @@
           },
           "5": {
             "on": true,
-            "lvl": 3.499999046,
+            "lvl": 5.400319099,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9402,7 +9402,7 @@
           },
           "6": {
             "on": true,
-            "lvl": 0.600001812,
+            "lvl": -0.629537106,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9426,7 +9426,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -9.299998283,
+            "lvl": -9.600000381,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9442,7 +9442,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -10.29999924,
+            "lvl": -11.59999847,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -9457,16 +9457,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 48
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -9598,7 +9598,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -11.80070877,
+        "fdr": -12.9382019,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -9723,7 +9723,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10.09999752,
+            "lvl": 0.149111748,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9731,7 +9731,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -2.899999619,
+            "lvl": -10.99999905,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9739,7 +9739,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -9.79999733,
+            "lvl": -10.19999981,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -9755,11 +9755,11 @@
           },
           "6": {
             "on": true,
-            "lvl": -1.29999876,
+            "lvl": 3.16339016,
             "pon": false,
             "mode": "POST",
             "plink": 0,
-            "pan": 38
+            "pan": -1
           },
           "7": {
             "on": true,
@@ -9779,7 +9779,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -8.214061737,
+            "lvl": -6.499998569,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -9810,16 +9810,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -9951,7 +9951,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -12.59999752,
+        "fdr": -55.71396255,
         "pan": 59,
         "wid": 100,
         "solosafe": false,
@@ -10068,7 +10068,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 0.600001812,
+            "lvl": -11.7168951,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10076,7 +10076,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -9.5,
+            "lvl": -7.994530201,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10092,7 +10092,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -12.09999847,
+            "lvl": -11.79999828,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10132,7 +10132,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -6.899998188,
+            "lvl": -8.399999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10148,14 +10148,14 @@
           },
           "11": {
             "on": true,
-            "lvl": -10.19999981,
+            "lvl": -10.09999752,
             "pon": false,
             "mode": "POST",
             "plink": 0,
             "pan": 0
           },
           "12": {
-            "on": false,
+            "on": true,
             "lvl": -10,
             "pon": false,
             "mode": "POST",
@@ -10163,16 +10163,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 59
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -10304,7 +10304,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -7.999999523,
+        "fdr": -10.29999924,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -10426,7 +10426,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -3.592967987,
+            "lvl": 0.227901936,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10434,7 +10434,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -4.700000286,
+            "lvl": -3.399999142,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10442,7 +10442,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -1.099998951,
+            "lvl": -5.799999237,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10458,7 +10458,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -1.499998569,
+            "lvl": -1.04480505,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10466,7 +10466,7 @@
           },
           "7": {
             "on": true,
-            "lvl": -8.099999428,
+            "lvl": -15.8527298,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -10498,7 +10498,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -5.499999523,
+            "lvl": -5.399999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10513,16 +10513,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -10776,7 +10776,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10,
+            "lvl": -9.600000381,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10784,7 +10784,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -14.20000076,
+            "lvl": -11.79999828,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10832,7 +10832,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -8.985939026,
+            "lvl": -8.999998093,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -10863,16 +10863,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -11137,7 +11137,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -7.200000286,
+            "lvl": -10.40000153,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11145,7 +11145,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -10,
+            "lvl": -9.899999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11185,7 +11185,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -12.20000076,
+            "lvl": -10.19999981,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11216,16 +11216,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -11479,7 +11479,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -10,
+            "lvl": -9.899999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11487,7 +11487,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -9.700000763,
+            "lvl": -10.70000172,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11495,7 +11495,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -11.20000076,
+            "lvl": -9.5,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11535,7 +11535,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -7.299997807,
+            "lvl": -7.000000477,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11566,16 +11566,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -11837,7 +11837,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10.19999981,
+            "lvl": -10.99999905,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11845,7 +11845,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -6.499998569,
+            "lvl": -9.899999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11901,7 +11901,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -6.899998188,
+            "lvl": -6.499998569,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -11916,16 +11916,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -12057,7 +12057,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -6.482088566,
+        "fdr": -3.510062695,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -12171,7 +12171,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 0.399999619,
+            "lvl": -4.600000381,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12179,7 +12179,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -5.500662327,
+            "lvl": -9.110128403,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12187,7 +12187,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10.79999924,
+            "lvl": -5.899999142,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12195,7 +12195,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -22.79999924,
+            "lvl": -9.700000763,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12211,7 +12211,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -18.39999962,
+            "lvl": -16.70000076,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12235,7 +12235,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -26.29999924,
+            "lvl": -31.29999924,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12251,14 +12251,14 @@
           },
           "11": {
             "on": true,
-            "lvl": -10.79999924,
+            "lvl": -10.70000172,
             "pon": false,
             "mode": "POST",
             "plink": 0,
             "pan": 0
           },
           "12": {
-            "on": true,
+            "on": false,
             "lvl": -10,
             "pon": false,
             "mode": "POST",
@@ -12266,16 +12266,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -12406,8 +12406,8 @@
         "name": "PCORR",
         "icon": 6,
         "led": true,
-        "mute": true,
-        "fdr": -12.90000153,
+        "mute": false,
+        "fdr": -13.70000076,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -12431,7 +12431,7 @@
           "mdl": "GATE",
           "mix": 100,
           "gain": 0,
-          "thr": -36.5,
+          "thr": -52,
           "range": 40,
           "att": 10,
           "hld": 10,
@@ -12522,7 +12522,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 6.29999876,
+            "lvl": -5.099999905,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -12530,7 +12530,7 @@
           },
           "2": {
             "on": true,
-            "lvl": 0,
+            "lvl": -1.471083164,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12538,17 +12538,17 @@
           },
           "3": {
             "on": true,
-            "lvl": -0.099999905,
+            "lvl": -21.29999924,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "4": {
             "on": true,
-            "lvl": -4.200000763,
+            "lvl": -16.29999924,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
@@ -12602,7 +12602,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -12.20000076,
+            "lvl": -5.499999523,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12617,18 +12617,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.944082737,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.99234581,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -12758,7 +12758,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -14.14791107,
+        "fdr": -16.20000076,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -12873,7 +12873,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 2.300000191,
+            "lvl": -1.399998665,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12881,7 +12881,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -9.644329071,
+            "lvl": -9.428121567,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -12889,17 +12889,17 @@
           },
           "3": {
             "on": true,
-            "lvl": -0.499999523,
+            "lvl": -12.59999752,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "4": {
             "on": true,
-            "lvl": 0.395200253,
+            "lvl": -13.29999924,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
@@ -12913,7 +12913,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -3.199999332,
+            "lvl": 1.900000572,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12953,7 +12953,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -6.20000124,
+            "lvl": -6.700000763,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -12968,18 +12968,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -13109,7 +13109,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -12.69999981,
+        "fdr": -10.90000153,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -13224,7 +13224,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 1.700000763,
+            "lvl": -2.899999619,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13232,7 +13232,7 @@
           },
           "2": {
             "on": true,
-            "lvl": 0.661609173,
+            "lvl": -0.720083714,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13240,7 +13240,7 @@
           },
           "3": {
             "on": true,
-            "lvl": 2.000000477,
+            "lvl": 0.499999523,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -13248,15 +13248,15 @@
           },
           "4": {
             "on": true,
-            "lvl": 0.31952858,
+            "lvl": -11.79999828,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "5": {
             "on": true,
-            "lvl": 2.999999523,
+            "lvl": 5.081298351,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13264,7 +13264,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -1.600000858,
+            "lvl": -0.628409386,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13288,7 +13288,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -0.899999142,
+            "lvl": -3.79999876,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13319,18 +13319,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.99234581,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -13460,7 +13460,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -7.100000381,
+        "fdr": -10.5,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -13583,7 +13583,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -4.944865704,
+            "lvl": -0.483763218,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13591,17 +13591,17 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -26.49999809,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "4": {
             "on": true,
-            "lvl": -11.70000076,
+            "lvl": -25.10000038,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
@@ -13623,7 +13623,7 @@
           },
           "7": {
             "on": true,
-            "lvl": -9.100000381,
+            "lvl": -9.968746185,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -13639,7 +13639,7 @@
           },
           "9": {
             "on": true,
-            "lvl": -4.531359673,
+            "lvl": -4.500000477,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13655,7 +13655,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -11.79999828,
+            "lvl": -11.90000057,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13670,18 +13670,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.088871956,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -13811,7 +13811,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -17.4263649,
+        "fdr": -8.599998474,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -13835,7 +13835,7 @@
           "mdl": "GATE",
           "mix": 100,
           "gain": 0,
-          "thr": -43.5,
+          "thr": -68.5,
           "range": 40,
           "att": 10,
           "hld": 10,
@@ -13918,7 +13918,7 @@
             "pre": false
           },
           "4": {
-            "on": true,
+            "on": false,
             "lvl": 0,
             "pre": false
           }
@@ -13926,7 +13926,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 3.299999237,
+            "lvl": -1.29999876,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13934,7 +13934,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -1.552453041,
+            "lvl": -8.356525421,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -13942,17 +13942,17 @@
           },
           "3": {
             "on": true,
-            "lvl": -5.399999619,
+            "lvl": -12.69999981,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "4": {
             "on": true,
-            "lvl": 10,
+            "lvl": -0.931608677,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
@@ -13966,7 +13966,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -1.29999876,
+            "lvl": 3.79999876,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14016,23 +14016,23 @@
             "on": true,
             "lvl": -10,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -14162,7 +14162,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -16.59999847,
+        "fdr": -14.09999847,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -14277,7 +14277,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 10,
+            "lvl": -1.797873974,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14285,7 +14285,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -14.32900238,
+            "lvl": 0.684382915,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14293,7 +14293,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -7.999999523,
+            "lvl": -11.79999828,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14301,7 +14301,7 @@
           },
           "4": {
             "on": true,
-            "lvl": -11.50000095,
+            "lvl": -8.999998093,
             "pon": false,
             "mode": "PRE",
             "plink": 0,
@@ -14309,7 +14309,7 @@
           },
           "5": {
             "on": true,
-            "lvl": 2.300000191,
+            "lvl": 3.385894299,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14317,7 +14317,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -3.299999237,
+            "lvl": -1.600000858,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14372,18 +14372,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": 0,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -14513,7 +14513,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -144,
+        "fdr": -12.30694008,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -14626,7 +14626,7 @@
         "send": {
           "1": {
             "on": true,
-            "lvl": 10,
+            "lvl": -2.700064182,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14634,7 +14634,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -9.899999619,
+            "lvl": -7.50244379,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14642,7 +14642,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -10.29999924,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14652,13 +14652,13 @@
             "on": true,
             "lvl": -9.5,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 0,
             "pan": 0
           },
           "5": {
             "on": true,
-            "lvl": -0.299999714,
+            "lvl": 3.410143852,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14706,7 +14706,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -9.899999619,
+            "lvl": -11.40000153,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -14721,18 +14721,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": 0,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -15070,18 +15070,18 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -6.040608883,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.99234581,
             "pon": false,
-            "mode": "POST",
+            "mode": "PRE",
             "plink": 1,
             "pan": 0
           },
@@ -15211,8 +15211,8 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -144,
-        "pan": -46,
+        "fdr": -15.92586994,
+        "pan": 0,
         "wid": 100,
         "solosafe": false,
         "mon": "A",
@@ -15336,7 +15336,7 @@
           },
           "2": {
             "on": true,
-            "lvl": -6.899998188,
+            "lvl": -8.999998093,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -15344,7 +15344,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -37.29999924,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -15423,20 +15423,20 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
-            "pan": -46
+            "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
-            "pan": -46
+            "pan": 0
           },
           "15": {
             "on": false,
@@ -15444,7 +15444,7 @@
             "pon": false,
             "mode": "POST",
             "plink": 1,
-            "pan": -46
+            "pan": 0
           },
           "16": {
             "on": false,
@@ -15452,7 +15452,7 @@
             "pon": false,
             "mode": "POST",
             "plink": 1,
-            "pan": -46
+            "pan": 0
           },
           "MX1": {
             "on": false,
@@ -15773,16 +15773,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -16123,16 +16123,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -16473,16 +16473,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -16808,7 +16808,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -10,
+            "lvl": -10.09999752,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -16823,16 +16823,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -17173,16 +17173,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -17314,7 +17314,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -13,
+        "fdr": -81.4907074,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -17473,7 +17473,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -4.100000858,
+            "lvl": -2.799999714,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -17528,16 +17528,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -17669,7 +17669,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -11.93054676,
+        "fdr": -8.799999237,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -17826,7 +17826,7 @@
           },
           "6": {
             "on": true,
-            "lvl": -4.900000095,
+            "lvl": -4.299998283,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -17881,16 +17881,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -18022,7 +18022,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": 5.999999046,
+        "fdr": 3.79999876,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -18230,16 +18230,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -18580,16 +18580,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -18856,7 +18856,7 @@
           },
           "3": {
             "on": true,
-            "lvl": -10,
+            "lvl": -17.70000076,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -18920,7 +18920,7 @@
           },
           "11": {
             "on": true,
-            "lvl": -9.899999619,
+            "lvl": -19.79999733,
             "pon": false,
             "mode": "POST",
             "plink": 0,
@@ -18935,16 +18935,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -19285,16 +19285,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -19635,16 +19635,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -19985,16 +19985,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -20335,16 +20335,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -20685,16 +20685,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -20817,7 +20817,7 @@
         "icon": 0,
         "led": true,
         "mute": false,
-        "fdr": -15.5,
+        "fdr": -6.499998569,
         "pan": 0,
         "wid": 100,
         "solosafe": false,
@@ -20991,16 +20991,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -21288,16 +21288,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -21585,16 +21585,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -21882,16 +21882,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -22179,16 +22179,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -22474,16 +22474,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -22771,16 +22771,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -23068,16 +23068,16 @@
             "pan": 0
           },
           "13": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
             "pan": 0
           },
           "14": {
-            "on": false,
-            "lvl": -144,
+            "on": true,
+            "lvl": -5.999999046,
             "pon": false,
             "mode": "POST",
             "plink": 1,
@@ -23656,7 +23656,7 @@
         "led": true,
         "busmono": false,
         "mute": false,
-        "fdr": 10,
+        "fdr": 2.099997997,
         "pan": 0,
         "wid": 100,
         "mon": "A",
@@ -23893,7 +23893,7 @@
         "led": true,
         "busmono": false,
         "mute": false,
-        "fdr": -7.000000477,
+        "fdr": -0.399999619,
         "pan": 0,
         "wid": 100,
         "mon": "A",
@@ -24130,7 +24130,7 @@
         "led": true,
         "busmono": false,
         "mute": false,
-        "fdr": 0.899999142,
+        "fdr": 3.499999046,
         "pan": 0,
         "wid": 100,
         "mon": "A",
@@ -25789,7 +25789,7 @@
         "led": true,
         "busmono": true,
         "mute": false,
-        "fdr": -10.59999943,
+        "fdr": -12.90000153,
         "pan": 0,
         "wid": 0,
         "mon": "A",
@@ -25902,7 +25902,7 @@
           },
           "5": {
             "on": false,
-            "lvl": -67.40000153,
+            "lvl": -144,
             "pre": false
           },
           "6": {
@@ -26020,13 +26020,13 @@
             "bal": 0
           }
         },
-        "col": 18,
-        "name": ".",
-        "icon": 0,
+        "col": 12,
+        "name": "Vox 6",
+        "icon": 102,
         "led": true,
         "busmono": false,
         "mute": false,
-        "fdr": 0.099999905,
+        "fdr": -0.099999905,
         "pan": 0,
         "wid": 100,
         "mon": "A",
@@ -26257,13 +26257,13 @@
             "bal": 0
           }
         },
-        "col": 18,
-        "name": ".",
-        "icon": 0,
+        "col": 12,
+        "name": "Vox 7",
+        "icon": 102,
         "led": true,
         "busmono": false,
         "mute": false,
-        "fdr": 0,
+        "fdr": -0.099999905,
         "pan": 0,
         "wid": 100,
         "mon": "A",
@@ -26376,7 +26376,7 @@
           },
           "5": {
             "on": false,
-            "lvl": -144,
+            "lvl": -83,
             "pre": false
           },
           "6": {
@@ -26396,7 +26396,7 @@
           },
           "9": {
             "on": false,
-            "lvl": -72.59999847,
+            "lvl": -144,
             "pre": false
           },
           "10": {
@@ -28465,7 +28465,7 @@
       },
       "7": {
         "name": "MGRP.7",
-        "mute": false
+        "mute": true
       },
       "8": {
         "name": "MGRP.8",

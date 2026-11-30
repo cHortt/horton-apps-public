@@ -275,7 +275,8 @@ export function applySnapMerge(
 
   // 4. Synchronize trunks connected to targetConsoleId with parsed snapshot I/O
   const trunkSummaries: TrunkDiffSummary[] = [];
-  const handledGroups = new Set<string>();
+  const connectedGroups = new Set<PortGroupCode>();
+  const propagatedPeerOutputs = new Map<string, { peerId: string; outGroup: PortGroupCode; channels: ChannelPatch[] }>();
 
   const nextTrunks: TrunkConnection[] = existingRig.trunks.map((trunk) => {
     const touchesSource = trunk.sourceNodeId === targetConsoleId;
@@ -283,8 +284,10 @@ export function applySnapMerge(
     if (!touchesSource && !touchesTarget) return trunk;
 
     const consoleGroup = touchesSource ? trunk.sourcePortGroup : trunk.targetPortGroup;
+    connectedGroups.add(consoleGroup);
     const parsedInputs = parsed.inputsByGroup[consoleGroup];
     const parsedOutputs = parsed.outputsByGroup[consoleGroup];
+    const isAes50Group = consoleGroup === 'A' || consoleGroup === 'B' || consoleGroup === 'C';
 
     let nextChannels = trunk.channels;
     let nextReturnChannels = trunk.returnChannels;
@@ -293,21 +296,17 @@ export function applySnapMerge(
       // Forward = console OUT -> peer; Return = peer -> console IN
       if (parsedOutputs && parsedOutputs.length > 0) {
         nextChannels = parsedOutputs.map((c) => ({ ...c, id: `${trunk.id}:fwd:${c.slot}` }));
-        handledGroups.add(`out:${consoleGroup}`);
       }
-      if (parsedInputs && parsedInputs.length > 0 && trunk.returnChannels.length > 0) {
+      if (parsedInputs && parsedInputs.length > 0 && (trunk.returnChannels.length > 0 || isAes50Group)) {
         nextReturnChannels = parsedInputs.map((c) => ({ ...c, id: `${trunk.id}:ret:${c.slot}` }));
-        handledGroups.add(`in:${consoleGroup}`);
       }
     } else if (touchesTarget) {
       // Forward = peer -> console IN; Return = console OUT -> peer
       if (parsedInputs && parsedInputs.length > 0) {
         nextChannels = parsedInputs.map((c) => ({ ...c, id: `${trunk.id}:fwd:${c.slot}` }));
-        handledGroups.add(`in:${consoleGroup}`);
       }
-      if (parsedOutputs && parsedOutputs.length > 0 && (trunk.returnChannels.length > 0 || consoleGroup === 'A' || consoleGroup === 'B' || consoleGroup === 'C')) {
+      if (parsedOutputs && parsedOutputs.length > 0 && (trunk.returnChannels.length > 0 || isAes50Group)) {
         nextReturnChannels = parsedOutputs.map((c) => ({ ...c, id: `${trunk.id}:ret:${c.slot}` }));
-        handledGroups.add(`out:${consoleGroup}`);
       }
     }
 
@@ -326,25 +325,70 @@ export function applySnapMerge(
     const peerNode = nextNodes.find((n) => n.id === peerId);
     if (peerNode && peerNode.kind !== 'console') {
       peerNode.portGroups = peerNode.portGroups.map((pg) => {
-        if (pg.code !== peerGroup) return pg;
-        if (touchesTarget && pg.direction === 'output' && parsedInputs) {
+        if (pg.code === peerGroup) {
+          if (touchesTarget && pg.direction === 'output' && parsedInputs) {
+            return {
+              ...pg,
+              channels: parsedInputs.map((c) => ({ ...c, id: `${peerNode.id}:in:${c.slot}` })),
+            };
+          }
+          if (touchesTarget && pg.direction === 'input' && parsedOutputs) {
+            return {
+              ...pg,
+              channels: parsedOutputs.map((c) => ({ ...c, id: `${peerNode.id}:out:${c.slot}` })),
+            };
+          }
+          if (touchesSource && pg.direction === 'input' && parsedOutputs) {
+            const idPrefix = pg.channels[0]?.id.includes(`:in:${peerGroup}:`)
+              ? `${peerNode.id}:in:${peerGroup}:`
+              : `${peerNode.id}:in:`;
+            return {
+              ...pg,
+              channels: parsedOutputs.map((c) => ({ ...c, id: `${idPrefix}${c.slot}` })),
+            };
+          }
+          if (touchesSource && pg.direction === 'output' && parsedInputs) {
+            return {
+              ...pg,
+              channels: parsedInputs.map((c) => ({ ...c, id: `${peerNode.id}:out:${peerGroup}:${c.slot}` })),
+            };
+          }
+          return pg;
+        }
+
+        // Propagate console outputs through pass-through stageboxes (e.g. DL32-B AES50-B -> XLR Out -> IEM Rack)
+        if (
+          touchesSource &&
+          pg.direction === 'output' &&
+          parsedOutputs &&
+          pg.channels.some(
+            (c) => c.passthroughFrom?.nodeId === peerNode.id && c.passthroughFrom.group === peerGroup,
+          )
+        ) {
+          const updatedPassthroughs: ChannelPatch[] = parsedOutputs.map((c) => ({
+            ...c,
+            id: `${peerNode.id}:out:${pg.code}:${c.slot}`,
+            sourceRef: undefined,
+            passthroughFrom: {
+              nodeId: peerNode.id,
+              group: peerGroup,
+              slot: c.slot,
+              direction: 'in',
+              label: c.rawName,
+            },
+            routeLabel: `XLR Out ${c.slot} ← AES50-${peerGroup}.${c.slot} (${c.rawName})`,
+          }));
+          propagatedPeerOutputs.set(`${peerNode.id}:${pg.code}`, {
+            peerId: peerNode.id,
+            outGroup: pg.code,
+            channels: updatedPassthroughs,
+          });
           return {
             ...pg,
-            channels: parsedInputs.map((c) => ({ ...c, id: `${peerNode.id}:in:${c.slot}` })),
+            channels: updatedPassthroughs,
           };
         }
-        if (touchesTarget && pg.direction === 'input' && parsedOutputs) {
-          return {
-            ...pg,
-            channels: parsedOutputs.map((c) => ({ ...c, id: `${peerNode.id}:out:${c.slot}` })),
-          };
-        }
-        if (touchesSource && pg.direction === 'input' && parsedOutputs) {
-          return {
-            ...pg,
-            channels: parsedOutputs.map((c) => ({ ...c, id: `${peerNode.id}:in:${c.slot}` })),
-          };
-        }
+
         return pg;
       });
     }
@@ -366,83 +410,123 @@ export function applySnapMerge(
     };
   });
 
-  // If this is a brand-new console with no existing trunks, synthesize trunks for active AES50 groups
-  if (isNewConsole) {
-    const autoGroups: PortGroupCode[] = ['A', 'B', 'C'];
-    let yOffset = 60;
-    for (const grp of autoGroups) {
-      const ins = parsed.inputsByGroup[grp] ?? [];
-      const outs = parsed.outputsByGroup[grp] ?? [];
-      if (ins.length === 0 && outs.length === 0) continue;
-
-      const peerId = `${targetConsoleId}-aes50-${grp.toLowerCase()}-peer`;
-      const isStageBox = grp === 'A' && ins.length >= outs.length;
-      const peerNode: HardwareNode = {
-        id: peerId,
-        kind: isStageBox ? 'stagebox' : 'external',
-        rawName: isStageBox ? `AES50-${grp} Stage Box` : `AES50-${grp} Peer`,
-        model: isStageBox ? 'Stage Box (Auto-Detected)' : `AES50-${grp} Device`,
-        zone: isStageBox ? 'Stage' : 'FOH Booth',
-        position: { x: isStageBox ? 40 : 850, y: yOffset },
-        sourceOrigin: 'snapshot',
-        portGroups: [
-          ...(ins.length
-            ? [
-                {
-                  id: `${peerId}:out:${grp}`,
-                  code: grp,
-                  label: `Outputs to ${mergedConsoleNode.rawName}`,
-                  direction: 'output' as const,
-                  capacity: 48,
-                  channels: ins.map((c) => ({ ...c, id: `${peerId}:out:${grp}:${c.slot}` })),
-                },
-              ]
-            : []),
-          ...(outs.length
-            ? [
-                {
-                  id: `${peerId}:in:${grp}`,
-                  code: grp,
-                  label: `Inputs from ${mergedConsoleNode.rawName}`,
-                  direction: 'input' as const,
-                  capacity: 48,
-                  channels: outs.map((c) => ({ ...c, id: `${peerId}:in:${grp}:${c.slot}` })),
-                },
-              ]
-            : []),
-        ],
-        mixBuses: [],
-      };
-      yOffset += 220;
-      nextNodes.push(peerNode);
-
-      const trunkId = `trunk-${targetConsoleId}-${grp.toLowerCase()}`;
-      const newTrunk: TrunkConnection = {
-        id: trunkId,
-        label: `AES50-${grp} Trunk`,
-        protocol: protocolForGroup(grp),
-        sourceNodeId: isStageBox ? peerId : targetConsoleId,
-        sourcePortGroup: grp,
-        targetNodeId: isStageBox ? targetConsoleId : peerId,
-        targetPortGroup: grp,
-        sourceOrigin: 'snapshot',
-        channels: (isStageBox ? ins : outs).map((c) => ({ ...c, id: `${trunkId}:fwd:${c.slot}` })),
-        returnChannels: (isStageBox ? outs : ins).map((c) => ({
+  // Propagate updated stagebox pass-through outputs along downstream analog trunks (e.g. DL32-B -> IEM Rack)
+  if (propagatedPeerOutputs.size > 0) {
+    for (let i = 0; i < nextTrunks.length; i++) {
+      const trunk = nextTrunks[i];
+      const prop = propagatedPeerOutputs.get(`${trunk.sourceNodeId}:${trunk.sourcePortGroup}`);
+      if (!prop) continue;
+      nextTrunks[i] = {
+        ...trunk,
+        channels: prop.channels.map((c) => ({
           ...c,
-          id: `${trunkId}:ret:${c.slot}`,
+          id: `${trunk.id}:fwd:${c.slot}`,
+          passthroughFrom: undefined,
         })),
       };
-      nextTrunks.push(newTrunk);
-      trunkSummaries.push({
-        trunkId,
-        label: newTrunk.label,
-        beforeForward: 0,
-        afterForward: newTrunk.channels.length,
-        beforeReturn: 0,
-        afterReturn: newTrunk.returnChannels.length,
-        isNew: true,
-      });
+      const destNode = nextNodes.find((n) => n.id === trunk.targetNodeId);
+      if (destNode && destNode.kind !== 'console') {
+        destNode.portGroups = destNode.portGroups.map((pg) => {
+          if (pg.code !== trunk.targetPortGroup || pg.direction !== 'input') return pg;
+          return {
+            ...pg,
+            channels: prop.channels.map((c) => ({
+              ...c,
+              id: `${destNode.id}:in:${pg.code}:${c.slot}`,
+              passthroughFrom: undefined,
+            })),
+          };
+        });
+      }
     }
+  }
+
+  // Synthesize trunks for any active AES50 groups (A/B/C) that do not yet have a connected trunk
+  const autoGroups: PortGroupCode[] = ['A', 'B', 'C'];
+  let yOffset = isNewConsole ? 60 : Math.max(500, ...nextNodes.map((n) => n.position.y + 180));
+  for (const grp of autoGroups) {
+    if (connectedGroups.has(grp)) continue;
+    const ins = parsed.inputsByGroup[grp] ?? [];
+    const outs = parsed.outputsByGroup[grp] ?? [];
+    if (ins.length === 0 && outs.length === 0) continue;
+
+    const peerId = `${targetConsoleId}-aes50-${grp.toLowerCase()}-peer`;
+    const isStageBox = grp === 'A' && ins.length >= outs.length;
+    const peerNode: HardwareNode = {
+      id: peerId,
+      kind: isStageBox || grp === 'B' ? 'stagebox' : 'external',
+      rawName: isStageBox || grp === 'B' ? `AES50-${grp} Stage Box` : `AES50-${grp} Peer`,
+      model: isStageBox || grp === 'B' ? 'Stage Box (Auto-Detected)' : `AES50-${grp} Device`,
+      zone: isStageBox ? 'Stage' : grp === 'B' ? 'Stage Rack' : 'FOH Booth',
+      position: { x: isStageBox || grp === 'B' ? 40 : 860, y: yOffset },
+      sourceOrigin: 'snapshot',
+      portGroups: [
+        ...(ins.length
+          ? [
+              {
+                id: `${peerId}:out:${grp}`,
+                code: grp,
+                label: `Outputs to ${mergedConsoleNode.rawName}`,
+                direction: 'output' as const,
+                capacity: 48,
+                channels: ins.map((c) => ({ ...c, id: `${peerId}:out:${grp}:${c.slot}` })),
+              },
+            ]
+          : []),
+        ...(outs.length
+          ? [
+              {
+                id: `${peerId}:in:${grp}`,
+                code: grp,
+                label: `Inputs from ${mergedConsoleNode.rawName}`,
+                direction: 'input' as const,
+                capacity: 48,
+                channels: outs.map((c) => ({ ...c, id: `${peerId}:in:${grp}:${c.slot}` })),
+              },
+            ]
+          : []),
+      ],
+      mixBuses: [],
+    };
+    yOffset += 220;
+    nextNodes.push(peerNode);
+
+    const trunkId = `trunk-${targetConsoleId}-${grp.toLowerCase()}`;
+    const newTrunk: TrunkConnection = {
+      id: trunkId,
+      label: `AES50-${grp} Trunk`,
+      protocol: protocolForGroup(grp),
+      sourceNodeId: isStageBox ? peerId : targetConsoleId,
+      sourcePortGroup: grp,
+      targetNodeId: isStageBox ? targetConsoleId : peerId,
+      targetPortGroup: grp,
+      sourceOrigin: 'snapshot',
+      channels: (isStageBox ? ins : outs).map((c) => ({ ...c, id: `${trunkId}:fwd:${c.slot}` })),
+      returnChannels: (isStageBox ? outs : ins).map((c) => ({
+        ...c,
+        id: `${trunkId}:ret:${c.slot}`,
+      })),
+    };
+    nextTrunks.push(newTrunk);
+
+    // Link bus outputs on this newly created AES50 trunk
+    for (const bus of mergedConsoleNode.mixBuses) {
+      for (const out of bus.outputs) {
+        if (out.group === grp) {
+          out.trunkId = trunkId;
+        }
+      }
+    }
+
+    trunkSummaries.push({
+      trunkId,
+      label: newTrunk.label,
+      beforeForward: 0,
+      afterForward: newTrunk.channels.length,
+      beforeReturn: 0,
+      afterReturn: newTrunk.returnChannels.length,
+      isNew: true,
+    });
   }
 
   // 5. Preserve Layer 2 annotations and track any removed annotated items in annotations.orphaned

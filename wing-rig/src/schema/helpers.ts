@@ -517,7 +517,10 @@ export function traceSignal(doc: RigDocument, target: TraceTarget): TraceResult 
       });
     }
 
-    // 2c. Walk downstream outputs from bus (and indirect monitor) across trunks
+    // 2c. Walk downstream outputs from bus (and indirect monitor) across trunks and pass-through peers
+    const downstreamQueue: Array<{ nodeId: string; group: PortGroupCode; slot: number; stereoSide?: 'L' | 'R' }> = [];
+    const downstreamVisited = new Set<string>();
+
     for (const b of busesToFollow) {
       for (const out of b.outputs) {
         for (const pg of consoleNode.portGroups) {
@@ -532,6 +535,17 @@ export function traceSignal(doc: RigDocument, target: TraceTarget): TraceResult 
             activeTrunkIds.add(trunk.id);
             activeNodeIds.add(match.peerNodeId);
             activeChannelIds.add(match.channel.id);
+
+            const peerNode = getNodeById(doc, match.peerNodeId);
+            if (peerNode) {
+              for (const pg of peerNode.portGroups) {
+                if (pg.code === match.peerGroup && pg.direction !== 'output') {
+                  const peerCh = pg.channels.find((c) => c.slot === out.slot);
+                  if (peerCh) activeChannelIds.add(peerCh.id);
+                }
+              }
+            }
+
             pushStep({
               nodeId: match.peerNodeId,
               nodeLabel: nodeLabel(match.peerNodeId),
@@ -541,6 +555,76 @@ export function traceSignal(doc: RigDocument, target: TraceTarget): TraceResult 
               detail: `${resolveTrunkName(doc, trunk)} Ch ${out.slot}${out.stereoSide ? ` (${out.stereoSide})` : ''} → ${nodeLabel(match.peerNodeId)} Out ${out.slot}`,
               kind: 'destination',
             });
+
+            const visitKey = `${match.peerNodeId}:${match.peerGroup}:${out.slot}`;
+            if (!downstreamVisited.has(visitKey)) {
+              downstreamVisited.add(visitKey);
+              downstreamQueue.push({
+                nodeId: match.peerNodeId,
+                group: match.peerGroup,
+                slot: out.slot,
+                stereoSide: out.stereoSide,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Continue walking downstream through intermediate pass-through hardware (e.g. DL32-B AES50-B -> Analog XLR -> IEM Rack)
+    while (downstreamQueue.length > 0) {
+      const hop = downstreamQueue.shift()!;
+      const hopNode = getNodeById(doc, hop.nodeId);
+      if (!hopNode) continue;
+
+      for (const pg of hopNode.portGroups) {
+        if (pg.direction === 'input') continue;
+        for (const outCh of pg.channels) {
+          if (
+            outCh.passthroughFrom &&
+            outCh.passthroughFrom.nodeId === hopNode.id &&
+            outCh.passthroughFrom.group === hop.group &&
+            outCh.passthroughFrom.slot === hop.slot
+          ) {
+            activeChannelIds.add(outCh.id);
+            for (const trunk of doc.trunks) {
+              const nextMatch = getTrunkChannelMatch(trunk, hopNode.id, pg.code, outCh.slot, 'out');
+              if (!nextMatch) continue;
+              activeTrunkIds.add(trunk.id);
+              activeNodeIds.add(nextMatch.peerNodeId);
+              activeChannelIds.add(nextMatch.channel.id);
+
+              const destNode = getNodeById(doc, nextMatch.peerNodeId);
+              if (destNode) {
+                for (const dpg of destNode.portGroups) {
+                  if (dpg.code === nextMatch.peerGroup && dpg.direction !== 'output') {
+                    const destCh = dpg.channels.find((c) => c.slot === outCh.slot);
+                    if (destCh) activeChannelIds.add(destCh.id);
+                  }
+                }
+              }
+
+              pushStep({
+                nodeId: nextMatch.peerNodeId,
+                nodeLabel: nodeLabel(nextMatch.peerNodeId),
+                trunkId: trunk.id,
+                trunkLabel: resolveTrunkName(doc, trunk),
+                protocol: trunk.protocol,
+                detail: `${resolveTrunkName(doc, trunk)} Ch ${outCh.slot}${hop.stereoSide ? ` (${hop.stereoSide})` : ''} → ${nodeLabel(nextMatch.peerNodeId)} In ${outCh.slot}`,
+                kind: 'destination',
+              });
+
+              const nextKey = `${nextMatch.peerNodeId}:${nextMatch.peerGroup}:${outCh.slot}`;
+              if (!downstreamVisited.has(nextKey)) {
+                downstreamVisited.add(nextKey);
+                downstreamQueue.push({
+                  nodeId: nextMatch.peerNodeId,
+                  group: nextMatch.peerGroup,
+                  slot: outCh.slot,
+                  stereoSide: hop.stereoSide,
+                });
+              }
+            }
           }
         }
       }
@@ -705,6 +789,37 @@ export function traceSignal(doc: RigDocument, target: TraceTarget): TraceResult 
             ch.passthroughFrom.slot,
             'in',
           );
+        }
+
+        // If this output is driven by a console mix bus, highlight the originating bus too
+        if (
+          cur.dir === 'out' &&
+          ch.sourceRef &&
+          (ch.sourceRef.group === 'BUS' ||
+            ch.sourceRef.group === 'MAIN' ||
+            ch.sourceRef.group === 'MTX' ||
+            ch.sourceRef.group === 'MON')
+        ) {
+          const busKindMap: Record<string, MixBusKind> = {
+            BUS: 'bus',
+            MAIN: 'main',
+            MTX: 'mtx',
+            MON: 'mon',
+          };
+          const srcNode = getNodeById(doc, ch.sourceRef.nodeId);
+          const bKind = busKindMap[ch.sourceRef.group];
+          const srcBus = srcNode?.mixBuses.find(
+            (mb) => mb.kind === bKind && mb.index === ch.sourceRef!.slot,
+          );
+          if (srcBus) {
+            activeBusIds.add(srcBus.id);
+            orderedUpstream.unshift({
+              nodeId: srcNode!.id,
+              nodeLabel: resolveNodeName(doc, srcNode!),
+              detail: `${srcBus.kind.toUpperCase()} ${srcBus.index} · ${resolveBusName(doc, srcBus)}`,
+              kind: 'bus',
+            });
+          }
         }
       }
     }

@@ -76,6 +76,24 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
     expect(bus12?.rawName).toBe('Choir');
     expect(bus12?.mono).toBe(true);
     expect(bus12?.outputs.some((o) => o.group === 'A' && o.slot === 15)).toBe(true);
+
+    // Verify updated AES50-B IEM expansion routing (Bus 13–16 -> out.B.1..8) and preamp gains
+    const aesBOut = parsed.outputsByGroup.B ?? [];
+    expect(aesBOut.length).toBe(8);
+    expect(aesBOut.find((c) => c.slot === 1)?.rawName).toBe('Vox 6 L');
+    expect(aesBOut.find((c) => c.slot === 3)?.rawName).toBe('Vox 7 L');
+    const bus13 = parsed.consoleNode.mixBuses.find((b) => b.kind === 'bus' && b.index === 13);
+    const bus14 = parsed.consoleNode.mixBuses.find((b) => b.kind === 'bus' && b.index === 14);
+    expect(bus13?.rawName).toBe('Vox 6');
+    expect(bus13?.outputs.map((o) => `${o.group}.${o.slot}`)).toEqual(['B.1', 'B.2']);
+    expect(bus14?.rawName).toBe('Vox 7');
+    expect(bus14?.outputs.map((o) => `${o.group}.${o.slot}`)).toEqual(['B.3', 'B.4']);
+
+    const aesBIn = parsed.inputsByGroup.B ?? [];
+    expect(aesBIn.find((c) => c.slot === 1)?.gainDb).toBe(30);
+    const lcl7 = parsed.inputsByGroup.LCL?.find((c) => c.slot === 7);
+    expect(lcl7?.rawName).toBe('Vx 7');
+    expect(lcl7?.gainDb).toBe(27.5);
   });
 
   it('merges SHC-Monitor.snap deterministically, preserves Layer 2 annotations & manual gear, and is idempotent', () => {
@@ -94,7 +112,7 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
 
     const parsed = parseWingSnap(SHC_SNAP_RAW, {
       fileName: 'SHC-Monitor.snap',
-      importedAt: '2026-11-25T19:00:00.000Z',
+      importedAt: '2026-11-29T19:00:00.000Z',
     });
 
     const previewDiff = computeSnapMergeDiff(baseRig, parsed);
@@ -105,9 +123,10 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
     const firstMerge = applySnapMerge(baseRig, parsed);
     expect(validateRigDocument(firstMerge.rig).valid).toBe(true);
 
-    // Manual nodes (FOH WING, Media PC, PA Amp Rack, DL32, Wireless, IEM) all survive
-    expect(firstMerge.rig.nodes.length).toBe(7);
+    // Manual nodes (FOH WING, Media PC, PA Amp Rack, DL32 A & B, Wireless, IEM) all survive
+    expect(firstMerge.rig.nodes.length).toBe(8);
     expect(firstMerge.rig.nodes.some((n) => n.id === 'pa-amp-rack')).toBe(true);
+    expect(firstMerge.rig.nodes.some((n) => n.id === 'dl32-b')).toBe(true);
 
     // Layer 2 annotations preserved!
     expect(firstMerge.rig.annotations.nodes['stage-wing']?.friendlyName).toBe(
@@ -115,6 +134,7 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
     );
     expect(firstMerge.rig.annotations.nodes['stage-wing']?.position).toEqual({ x: 455, y: 210 });
     expect(firstMerge.rig.annotations.trunks['trunk-aes50-c']?.cableTag).toBe('CAT6-FOH-TRUNK');
+    expect(firstMerge.rig.annotations.trunks['trunk-aes50-b']?.cableTag).toBe('CAT6-SHIELD-B1');
 
     // Removed annotated channel moved to orphaned!
     expect(
@@ -135,6 +155,19 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
     expect(subTrace.activeNodeIds).toContain('stage-wing');
     expect(subTrace.activeNodeIds).toContain('dl32-stage');
 
+    // Bus 13 (Vox 6) traces through AES50-B -> DL32 (B) -> IEM Rack on the merged snapshot rig
+    const vox6Trace = traceSignal(firstMerge.rig, {
+      type: 'bus',
+      nodeId: 'stage-wing',
+      busKind: 'bus',
+      busIndex: 13,
+      busId: 'stage-wing:bus:13',
+    });
+    expect(vox6Trace.activeNodeIds).toContain('dl32-b');
+    expect(vox6Trace.activeNodeIds).toContain('iem-rack');
+    expect(vox6Trace.activeTrunkIds).toContain('trunk-aes50-b');
+    expect(vox6Trace.activeTrunkIds).toContain('trunk-dl32b-iem');
+
     // Idempotency: merging the exact same snapshot a second time produces zero changes & zero new orphans
     const secondMerge = applySnapMerge(firstMerge.rig, parsed);
     expect(secondMerge.diff.addedChannels).toEqual([]);
@@ -147,5 +180,34 @@ describe('Behringer WING .snap parser (SHC-Monitor.snap fixture)', () => {
     expect(secondMerge.rig.annotations.orphaned.length).toBe(
       firstMerge.rig.annotations.orphaned.length,
     );
+  });
+
+  it('auto-synthesizes a missing AES50-B trunk when importing onto an existing rig without AES50-B', () => {
+    const legacyRig = createMockRig();
+    // Simulate an older rig that did not yet have dl32-b or AES50-B trunks
+    legacyRig.nodes = legacyRig.nodes.filter((n) => n.id !== 'dl32-b');
+    legacyRig.trunks = legacyRig.trunks.filter(
+      (t) => t.id !== 'trunk-aes50-b' && t.id !== 'trunk-dl32b-iem',
+    );
+
+    const parsed = parseWingSnap(SHC_SNAP_RAW, {
+      fileName: 'SHC-Monitor.snap',
+      importedAt: '2026-11-29T19:00:00.000Z',
+    });
+
+    const merged = applySnapMerge(legacyRig, parsed, 'stage-wing');
+    expect(validateRigDocument(merged.rig).valid).toBe(true);
+
+    const newBTrunk = merged.rig.trunks.find((t) => t.id === 'trunk-stage-wing-b');
+    expect(newBTrunk).toBeDefined();
+    expect(newBTrunk?.channels.length).toBe(8);
+    expect(newBTrunk?.returnChannels.length).toBe(1);
+    expect(merged.diff.trunkSummaries.some((s) => s.trunkId === 'trunk-stage-wing-b' && s.isNew)).toBe(
+      true,
+    );
+
+    const stageWing = merged.rig.nodes.find((n) => n.id === 'stage-wing')!;
+    const bus13 = stageWing.mixBuses.find((b) => b.kind === 'bus' && b.index === 13);
+    expect(bus13?.outputs[0]?.trunkId).toBe('trunk-stage-wing-b');
   });
 });

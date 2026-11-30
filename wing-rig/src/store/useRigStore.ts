@@ -19,7 +19,7 @@ import type {
   StagedPatchEntry,
 } from '../schema/patch';
 import { traceSignal, validateRigDocument } from '../schema/helpers';
-import { createMockRig } from '../schema/mockRig';
+import { createMockRig, isStaleUnmodifiedDemoRig } from '../schema/mockRig';
 import { applySnapMerge, type SnapMergeDiff } from '../parser/merge';
 import { parseWingSnap, type ParsedWingSnapshot } from '../parser/wingSnapParser';
 import { applyPatchOpsToRawSnap, buildDefaultSnapExportName } from '../parser/snapPatcher';
@@ -87,7 +87,11 @@ function loadInitialRig(): RigDocument {
     const parsed = JSON.parse(raw) as unknown;
     const validation = validateRigDocument(parsed);
     if (validation.valid) {
-      return parsed as RigDocument;
+      const doc = parsed as RigDocument;
+      if (isStaleUnmodifiedDemoRig(doc)) {
+        return createMockRig();
+      }
+      return doc;
     }
   } catch {
     // Fallback cleanly to demo rig if localStorage is corrupted
@@ -357,11 +361,32 @@ export function useRigStore() {
           return;
         }
 
+        const upgradedEntries = storedEntries.map((entry) => {
+          if (
+            !isStaleUnmodifiedDemoRig(entry.rig, {
+              baselineCount: Object.keys(entry.baselines).length,
+              stagedPatchCount: entry.stagedPatches.length,
+            })
+          ) {
+            return entry;
+          }
+          const fresh = createMockRig();
+          const refreshed: RigLibraryEntry = {
+            ...entry,
+            updatedAt: fresh.updatedAt,
+            rig: fresh,
+            baselineRig: cloneRigDocument(fresh),
+            linkConfig: inferConsoleLinkConfig(fresh),
+          };
+          void saveLibraryEntry(refreshed);
+          return refreshed;
+        });
+
         const savedActiveId = readActiveProfileId();
         const chosen =
-          storedEntries.find((e) => e.id === savedActiveId) ?? storedEntries[0];
+          upgradedEntries.find((e) => e.id === savedActiveId) ?? upgradedEntries[0];
 
-        setLibraryEntries(storedEntries);
+        setLibraryEntries(upgradedEntries);
         setActiveProfileId(chosen.id);
         setRig(chosen.rig);
         setBaselineRig(chosen.baselineRig ?? cloneRigDocument(chosen.rig));

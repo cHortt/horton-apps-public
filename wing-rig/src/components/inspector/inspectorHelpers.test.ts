@@ -111,7 +111,8 @@ describe('inspectorHelpers', () => {
     const allStrips = buildConsoleStripRows(stageWing, { includeVacant: true });
     expect(allStrips.filter((s) => s.kind === 'ch')).toHaveLength(40);
     expect(allStrips.filter((s) => s.kind === 'aux')).toHaveLength(8);
-    expect(allStrips.find((s) => s.kind === 'ch' && s.index === 22)?.isVacant).toBe(true);
+    expect(allStrips.find((s) => s.kind === 'ch' && s.index === 22)?.isVacant).toBe(false);
+    expect(allStrips.find((s) => s.kind === 'ch' && s.index === 27)?.isVacant).toBe(true);
     expect(allStrips.find((s) => s.kind === 'aux' && s.index === 4)?.isVacant).toBe(true);
     expect(allStrips.find((s) => s.kind === 'ch' && s.index === 1)?.isVacant).toBe(false);
 
@@ -120,7 +121,7 @@ describe('inspectorHelpers', () => {
     expect(allBuses.filter((b) => b.kind === 'mtx')).toHaveLength(8);
     expect(allBuses.filter((b) => b.kind === 'main')).toHaveLength(4);
     expect(allBuses.filter((b) => b.kind === 'mon')).toHaveLength(2);
-    expect(allBuses.find((b) => b.kind === 'bus' && b.index === 13)?.isVacant).toBe(true);
+    expect(allBuses.find((b) => b.kind === 'bus' && b.index === 13)?.isVacant).toBe(false);
     expect(allBuses.find((b) => b.kind === 'mtx' && b.index === 1)?.isVacant).toBe(true);
   });
 
@@ -224,8 +225,9 @@ describe('inspectorHelpers', () => {
     expect(src?.portGroup.code).toBe('A');
 
     const chips = getConnectedTrunkChips(rig, stageWing);
-    expect(chips.length).toBe(4);
+    expect(chips.length).toBe(5);
     expect(chips.some((c) => c.portCode === 'A' && c.directionArrow === '↔')).toBe(true);
+    expect(chips.some((c) => c.portCode === 'B' && c.directionArrow === '↔')).toBe(true);
 
     const zones = groupNodesByZone(rig, rig.nodes);
     expect(zones.map((z) => z.zone)).toEqual(['Stage', 'Stage Rack', 'FOH Booth', 'Amp Vault']);
