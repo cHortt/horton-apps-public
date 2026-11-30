@@ -19,7 +19,13 @@ import type {
   StagedPatchEntry,
 } from '../schema/patch';
 import { traceSignal, validateRigDocument } from '../schema/helpers';
-import { createMockRig, isStaleUnmodifiedDemoRig } from '../schema/mockRig';
+import {
+  createMockRig,
+  DEMO_RIG_REVISION,
+  hasPendingBuiltinRigUpdate,
+  isStaleUnmodifiedDemoRig,
+  mergeBuiltinRigUpdate,
+} from '../schema/mockRig';
 import { applySnapMerge, type SnapMergeDiff } from '../parser/merge';
 import { parseWingSnap, type ParsedWingSnapshot } from '../parser/wingSnapParser';
 import { applyPatchOpsToRawSnap, buildDefaultSnapExportName } from '../parser/snapPatcher';
@@ -175,6 +181,40 @@ export function writeInspectorCollapsed(collapsed: boolean): void {
   }
 }
 
+function readDismissedBuiltinRevision(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_PREFS);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { dismissedBuiltinRevision?: unknown };
+    return typeof parsed.dismissedBuiltinRevision === 'string'
+      ? parsed.dismissedBuiltinRevision
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDismissedBuiltinRevision(rev: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_PREFS);
+    let existing: Record<string, unknown> = {};
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    }
+    window.localStorage.setItem(
+      STORAGE_KEY_PREFS,
+      JSON.stringify({ ...existing, dismissedBuiltinRevision: rev }),
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function useRigStore() {
   const [shareMode, setShareMode] = useState<ShareModeInfo>(readCurrentShareMode);
   const lockedReadOnly = shareMode.lockedReadOnly;
@@ -192,6 +232,9 @@ export function useRigStore() {
   const [editModeState, setEditModeState] = useState<boolean>(false);
   const [patchUnlockedState, setPatchUnlockedState] = useState<boolean>(false);
   const [inspectorCollapsed, setInspectorCollapsedState] = useState<boolean>(readInspectorCollapsed);
+  const [dismissedBuiltinRevision, setDismissedBuiltinRevision] = useState<string | null>(
+    readDismissedBuiltinRevision,
+  );
   const [selection, setSelection] = useState<SelectionState>(null);
   const [trace, setTrace] = useState<TraceResult | null>(null);
   const [viewState, setViewState] = useState<AppViewMode>('canvas');
@@ -1269,6 +1312,31 @@ export function useRigStore() {
     URL.revokeObjectURL(url);
   }, [effectiveRig, lockedReadOnly]);
 
+  const hasBuiltinUpdate = useMemo(
+    () =>
+      !lockedReadOnly &&
+      rigOrigin === 'local' &&
+      hasPendingBuiltinRigUpdate(rig, dismissedBuiltinRevision),
+    [lockedReadOnly, rigOrigin, rig, dismissedBuiltinRevision],
+  );
+
+  const applyBuiltinRigUpdate = useCallback(() => {
+    if (lockedReadOnly) return;
+    const merged = mergeBuiltinRigUpdate(rig);
+    setRig(merged);
+    if (stagedPatches.length === 0) {
+      setBaselineRig(cloneRigDocument(merged));
+    }
+    setLinkConfig(inferConsoleLinkConfig(merged));
+    setSelection(null);
+    setTrace(null);
+  }, [lockedReadOnly, rig, stagedPatches.length]);
+
+  const dismissBuiltinUpdate = useCallback(() => {
+    setDismissedBuiltinRevision(DEMO_RIG_REVISION);
+    writeDismissedBuiltinRevision(DEMO_RIG_REVISION);
+  }, []);
+
   const resetToDemoRig = useCallback(() => {
     if (lockedReadOnly) return;
     const demo = createMockRig();
@@ -1280,6 +1348,8 @@ export function useRigStore() {
     void clearAllBaselines();
     setSelection(null);
     setTrace(null);
+    setDismissedBuiltinRevision(null);
+    writeDismissedBuiltinRevision(null);
   }, [lockedReadOnly]);
 
   return {
@@ -1294,6 +1364,9 @@ export function useRigStore() {
     shareSource: shareMode.source,
     sharedLoading,
     sharedLoadError,
+    hasBuiltinUpdate,
+    applyBuiltinRigUpdate,
+    dismissBuiltinUpdate,
     editMode,
     setEditMode,
     patchUnlocked,

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { createMockRig, isStaleUnmodifiedDemoRig } from './mockRig';
+import {
+  createMockRig,
+  DEMO_RIG_REVISION,
+  hasPendingBuiltinRigUpdate,
+  isStaleUnmodifiedDemoRig,
+  mergeBuiltinRigUpdate,
+} from './mockRig';
 import {
   buildNodeTopologySummary,
   resolveBusName,
@@ -149,6 +155,65 @@ describe('RigDocument schema & helpers', () => {
 
     const legacyEdited = { ...legacyUntouched, updatedAt: '2026-11-27T14:22:00.000Z' };
     expect(isStaleUnmodifiedDemoRig(legacyEdited)).toBe(false);
+  });
+
+  it('detects cached Sanctuary rigs missing AES50-B / DL32-B and merges update while preserving user edits', () => {
+    const current = createMockRig();
+    expect(hasPendingBuiltinRigUpdate(current)).toBe(false);
+
+    // Simulate a user's previously cached 7-node rig with custom note, moved node, and manual gear
+    const cachedOld = {
+      ...current,
+      updatedAt: '2026-11-28T10:00:00.000Z',
+      nodes: [
+        ...current.nodes
+          .filter((n) => n.id !== 'dl32-b')
+          .map((n) => (n.id === 'stage-wing' ? { ...n, position: { x: 470, y: 205 } } : n)),
+        {
+          id: 'custom-recorder',
+          kind: 'external' as const,
+          rawName: 'Backup Recorder',
+          model: 'Tascam',
+          zone: 'FOH Booth' as const,
+          position: { x: 1100, y: 500 },
+          sourceOrigin: 'manual' as const,
+          portGroups: [],
+          mixBuses: [],
+        },
+      ],
+      trunks: current.trunks.filter(
+        (t) => t.id !== 'trunk-aes50-b' && t.id !== 'trunk-dl32b-iem',
+      ),
+      annotations: {
+        ...current.annotations,
+        nodes: {
+          ...current.annotations.nodes,
+          'stage-wing': {
+            friendlyName: 'My Custom Stage Monitor WING',
+            notes: 'Keep this engineer note!',
+            position: { x: 470, y: 205 },
+          },
+        },
+      },
+    };
+
+    expect(hasPendingBuiltinRigUpdate(cachedOld)).toBe(true);
+    expect(hasPendingBuiltinRigUpdate(cachedOld, DEMO_RIG_REVISION)).toBe(false);
+
+    const upgraded = mergeBuiltinRigUpdate(cachedOld);
+    expect(validateRigDocument(upgraded).valid).toBe(true);
+    expect(hasPendingBuiltinRigUpdate(upgraded)).toBe(false);
+    expect(upgraded.nodes.some((n) => n.id === 'dl32-b')).toBe(true);
+    expect(upgraded.nodes.some((n) => n.id === 'custom-recorder')).toBe(true);
+    expect(upgraded.trunks.some((t) => t.id === 'trunk-aes50-b')).toBe(true);
+    expect(upgraded.trunks.some((t) => t.id === 'trunk-dl32b-iem')).toBe(true);
+    expect(upgraded.annotations.nodes['stage-wing']?.friendlyName).toBe(
+      'My Custom Stage Monitor WING',
+    );
+    expect(upgraded.nodes.find((n) => n.id === 'stage-wing')?.position).toEqual({
+      x: 470,
+      y: 205,
+    });
   });
 
   it('supports global search across labels, +48V, cable tags, and mix buses', () => {

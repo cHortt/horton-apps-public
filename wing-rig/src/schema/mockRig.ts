@@ -8,6 +8,7 @@ import type {
 
 export const DEMO_RIG_ID = 'sanctuary-dual-wing-demo';
 export const DEMO_RIG_UPDATED_AT = '2026-11-29T19:00:00.000Z';
+export const DEMO_RIG_REVISION = '2026-11-29-aes50b-dl32';
 export const LEGACY_DEMO_RIG_UPDATED_ATS = new Set(['2026-11-25T19:00:00.000Z']);
 
 /**
@@ -24,6 +25,106 @@ export function isStaleUnmodifiedDemoRig(
   if ((options?.baselineCount ?? 0) > 0) return false;
   if ((options?.stagedPatchCount ?? 0) > 0) return false;
   return true;
+}
+
+/**
+ * Detects whether a user's cached built-in Sanctuary rig is missing the latest
+ * built-in monitor topology update (AES50-B Midas DL32 + Bus 13-16 IEM expansion),
+ * even if they previously dragged blocks, edited notes, or imported an older .snap.
+ */
+export function hasPendingBuiltinRigUpdate(
+  doc: RigDocument,
+  dismissedRevision?: string | null,
+): boolean {
+  if (dismissedRevision === DEMO_RIG_REVISION) return false;
+  if (doc.id !== DEMO_RIG_ID) return false;
+  const hasDl32B = doc.nodes.some((n) => n.id === 'dl32-b');
+  const hasAes50B = doc.trunks.some(
+    (t) =>
+      t.id === 'trunk-aes50-b' ||
+      (t.sourceNodeId === 'stage-wing' && t.sourcePortGroup === 'B') ||
+      (t.targetNodeId === 'stage-wing' && t.targetPortGroup === 'B'),
+  );
+  return !hasDl32B || !hasAes50B;
+}
+
+/**
+ * Non-destructively merges the latest built-in monitor topology (Midas DL32 on AES50-B,
+ * Bus 13-16 IEM expansion, updated LCL.7 gain & full strips) into a user's cached rig
+ * while preserving all Layer 2 annotations (friendly names, cable tags, notes, positions)
+ * and any manually added external hardware/trunks.
+ */
+export function mergeBuiltinRigUpdate(existing: RigDocument): RigDocument {
+  const latest = createMockRig();
+  const latestNodeById = new Map(latest.nodes.map((n) => [n.id, n]));
+  const latestTrunkById = new Map(latest.trunks.map((t) => [t.id, t]));
+
+  // Refresh stage-wing and iem-rack Layer 1 routing while keeping user positions & all other nodes
+  const updatedNodes = existing.nodes.map((node) => {
+    if (node.id === 'stage-wing' || node.id === 'iem-rack') {
+      const fresh = latestNodeById.get(node.id);
+      if (fresh) {
+        return {
+          ...fresh,
+          position: node.position,
+          zone: node.zone,
+        };
+      }
+    }
+    return node;
+  });
+
+  // Add dl32-b if not already present
+  const existingNodeIds = new Set(updatedNodes.map((n) => n.id));
+  const dl32B = latestNodeById.get('dl32-b');
+  if (dl32B && !existingNodeIds.has('dl32-b')) {
+    updatedNodes.push(dl32B);
+    existingNodeIds.add('dl32-b');
+  }
+
+  // Refresh existing matching trunks and add AES50-B & DL32-B -> IEM trunks if missing
+  const updatedTrunks = existing.trunks.map((trunk) => {
+    if (trunk.id === 'trunk-wireless-lcl' || trunk.id === 'trunk-lcl-iem') {
+      const fresh = latestTrunkById.get(trunk.id);
+      if (fresh) return { ...fresh, label: trunk.label };
+    }
+    return trunk;
+  });
+  const existingTrunkIds = new Set(updatedTrunks.map((t) => t.id));
+  for (const newTrunkId of ['trunk-aes50-b', 'trunk-dl32b-iem'] as const) {
+    const freshTrunk = latestTrunkById.get(newTrunkId);
+    if (
+      freshTrunk &&
+      !existingTrunkIds.has(newTrunkId) &&
+      existingNodeIds.has(freshTrunk.sourceNodeId) &&
+      existingNodeIds.has(freshTrunk.targetNodeId)
+    ) {
+      updatedTrunks.push(freshTrunk);
+    }
+  }
+
+  return {
+    ...existing,
+    updatedAt: new Date().toISOString(),
+    nodes: updatedNodes,
+    trunks: updatedTrunks,
+    annotations: {
+      ...existing.annotations,
+      nodes: {
+        ...(latest.annotations.nodes['dl32-b'] ? { 'dl32-b': latest.annotations.nodes['dl32-b'] } : {}),
+        ...existing.annotations.nodes,
+      },
+      trunks: {
+        ...(latest.annotations.trunks['trunk-aes50-b']
+          ? { 'trunk-aes50-b': latest.annotations.trunks['trunk-aes50-b'] }
+          : {}),
+        ...(latest.annotations.trunks['trunk-dl32b-iem']
+          ? { 'trunk-dl32b-iem': latest.annotations.trunks['trunk-dl32b-iem'] }
+          : {}),
+        ...existing.annotations.trunks,
+      },
+    },
+  };
 }
 
 function makeStageInput(

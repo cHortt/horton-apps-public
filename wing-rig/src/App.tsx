@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
-import { AlertTriangle, Lock } from 'lucide-react';
+import { AlertTriangle, Lock, RefreshCw, X } from 'lucide-react';
 import { useRigStore } from './store/useRigStore';
 import { useTheme } from './store/useTheme';
 import { TopBar } from './components/TopBar';
@@ -201,6 +201,45 @@ export function App() {
         onImportRigJson={store.importRigJson}
         onSelectSearchHit={handleSelectSearchHit}
       />
+
+      {store.hasBuiltinUpdate && (
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-sky-300 dark:border-sky-800/80 bg-sky-50 dark:bg-sky-950/70 px-3.5 py-2 text-xs text-sky-950 dark:text-sky-100">
+          <div className="flex items-center gap-2 min-w-0">
+            <RefreshCw className="w-3.5 h-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+            <span className="leading-snug">
+              <strong className="font-semibold">Updated Monitor Rig available:</strong> adds{' '}
+              <span className="font-mono font-semibold">Midas DL32 (B)</span> on{' '}
+              <span className="font-mono font-semibold">AES50-B</span> →{' '}
+              <span className="font-mono font-semibold">IEM Rack</span> (Bus 13–16: Vox 6, Vox 7, Bus 15–16)
+              and updated preamp/strip routing. Your browser is currently showing an earlier cached copy.
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={store.applyBuiltinRigUpdate}
+              className="rounded-[2px] bg-sky-600 hover:bg-sky-700 dark:bg-sky-500 dark:hover:bg-sky-400 px-2.5 py-1 font-semibold text-white dark:text-slate-950 cursor-pointer transition-colors"
+            >
+              Update Rig (Keep My Notes)
+            </button>
+            <button
+              type="button"
+              onClick={store.resetToDemoRig}
+              className="rounded-[2px] border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 px-2.5 py-1 font-semibold text-sky-900 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-slate-800 cursor-pointer transition-colors"
+            >
+              Load Fresh Default
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss update banner"
+              onClick={store.dismissBuiltinUpdate}
+              className="rounded-[2px] p-1 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {store.sharedLoading ? (
         <main className="flex flex-1 items-center justify-center p-6">
