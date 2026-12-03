@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { AlertTriangle, Lock, RefreshCw, X } from 'lucide-react';
 import { useRigStore } from './store/useRigStore';
+import { useLiveBridge } from './store/useLiveBridge';
 import { useTheme } from './store/useTheme';
 import { TopBar } from './components/TopBar';
 import { SystemCanvas } from './components/canvas/SystemCanvas';
@@ -17,8 +18,9 @@ import { PatchStudio } from './components/patch/PatchStudio';
 import { ConsoleStripsView } from './components/strips/ConsoleStripsView';
 import { RigDiffView } from './components/diff/RigDiffView';
 import { RigLibraryModal } from './components/library/RigLibraryModal';
+import { LiveBridgeModal } from './components/live/LiveBridgeModal';
 import { PROTOCOL_META, resolveNodeName, resolveTrunkName } from './schema/helpers';
-import type { SearchHit, TraceTarget } from './schema/rig';
+import type { RigDocument, SearchHit, TraceTarget } from './schema/rig';
 
 export function App() {
   const store = useRigStore();
@@ -34,7 +36,45 @@ export function App() {
   const [addGearModalOpen, setAddGearModalOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
+  const [liveModalOpen, setLiveModalOpen] = useState(false);
   const [compareProfileId, setCompareProfileId] = useState<string | null>(null);
+
+  const lastBridgeRigStampRef = useRef<string | null>(null);
+
+  const handleReceiveLiveRig = useCallback(
+    (incomingRig: RigDocument) => {
+      lastBridgeRigStampRef.current = incomingRig.updatedAt;
+      store.applyLiveRig(incomingRig);
+    },
+    [store.applyLiveRig],
+  );
+
+  const live = useLiveBridge({
+    disabled: store.lockedReadOnly,
+    onReceiveRig: handleReceiveLiveRig,
+  });
+
+  // Sync Layer 2 edits (annotations, manual gear, canvas layout) back to the shared LAN bridge store
+  useEffect(() => {
+    if (live.connectionState !== 'connected' || store.lockedReadOnly || !store.editMode) return;
+    if (store.committedRig.updatedAt === lastBridgeRigStampRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastBridgeRigStampRef.current = store.committedRig.updatedAt;
+      live.publishLayer2Rig(store.committedRig);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    live.connectionState,
+    live.publishLayer2Rig,
+    store.lockedReadOnly,
+    store.editMode,
+    store.committedRig,
+  ]);
+
+  const boundConsoleCount = live.health?.consoles.length ?? 0;
+  const liveConsoleCount =
+    live.health?.consoles.filter((c) => c.state === 'live').length ?? 0;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -182,6 +222,11 @@ export function App() {
         auditAlertCount={auditAlertCount}
         diffCount={store.baselineDiff.totalChanges}
         libraryCount={Math.max(1, store.librarySummaries.length)}
+        liveConnectionState={live.connectionState}
+        liveMode={live.health?.mode}
+        liveArmed={live.session.armed}
+        liveConsoleCount={liveConsoleCount}
+        boundConsoleCount={boundConsoleCount}
         onToggleTheme={toggleTheme}
         onToggleInspector={store.toggleInspectorCollapsed}
         onToggleEditMode={() => store.setEditMode(!store.editMode)}
@@ -189,6 +234,9 @@ export function App() {
         onToggleView={store.setView}
         onOpenLibrary={() => {
           if (!store.lockedReadOnly) setLibraryModalOpen(true);
+        }}
+        onOpenLiveBridge={() => {
+          if (!store.lockedReadOnly) setLiveModalOpen(true);
         }}
         onOpenSnapImport={() => openSnapModal()}
         onOpenAddGear={() => {
@@ -294,11 +342,14 @@ export function App() {
         <main className="no-print flex-1 overflow-y-auto">
           <PatchStudio
             rig={store.rig}
+            committedRig={store.committedRig}
             baselines={store.baselineMetas}
             stagedPatches={store.stagedPatches}
             linkConfig={store.linkConfig}
             auditIssues={store.auditIssues}
             patchUnlocked={store.patchUnlocked}
+            live={live}
+            onOpenLiveBridge={() => setLiveModalOpen(true)}
             prefillIntent={store.patchPrefill}
             onClearPrefill={store.clearPatchPrefill}
             onTogglePatchUnlocked={() => store.setPatchUnlocked(!store.patchUnlocked)}
@@ -407,6 +458,13 @@ export function App() {
           onExportBundle={store.exportProfileBundle}
           onImportBundleOrRig={store.importProfileBundleOrRig}
           onCompareProfile={handleCompareFromLibrary}
+        />
+      )}
+      {!store.lockedReadOnly && liveModalOpen && (
+        <LiveBridgeModal
+          rig={store.rig}
+          live={live}
+          onClose={() => setLiveModalOpen(false)}
         />
       )}
     </div>

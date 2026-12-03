@@ -19,6 +19,7 @@ import type {
   PathAuditIssue,
   StagedPatchEntry,
 } from '../../schema/patch';
+import type { LiveBridgeController } from '../../store/useLiveBridge';
 import { resolveNodeName } from '../../schema/helpers';
 import { SourceReturnWizard } from './SourceReturnWizard';
 import { PatchMatrixView } from './PatchMatrixView';
@@ -29,11 +30,14 @@ type PatchTab = 'wizard' | 'matrix' | 'audit' | 'export';
 
 interface PatchStudioProps {
   rig: RigDocument;
+  committedRig: RigDocument;
   baselines: Record<string, ConsoleBaselineMeta>;
   stagedPatches: StagedPatchEntry[];
   linkConfig: ConsoleLinkConfig;
   auditIssues: PathAuditIssue[];
   patchUnlocked: boolean;
+  live?: LiveBridgeController;
+  onOpenLiveBridge?: () => void;
   prefillIntent?: PatchPrefillIntent | null;
   onClearPrefill?: () => void;
   onTogglePatchUnlocked: () => void;
@@ -55,11 +59,14 @@ const SPLIT_PORTS: PortGroupCode[] = ['A', 'B', 'C', 'SC', 'CRD', 'MOD', 'USB'];
 
 export function PatchStudio({
   rig,
+  committedRig,
   baselines,
   stagedPatches,
   linkConfig,
   auditIssues,
   patchUnlocked,
+  live,
+  onOpenLiveBridge,
   prefillIntent,
   onClearPrefill,
   onTogglePatchUnlocked,
@@ -351,9 +358,13 @@ export function PatchStudio({
         {activeTab === 'export' && (
           <SnapExportView
             rig={rig}
+            committedRig={committedRig}
             baselines={baselines}
             stagedPatches={stagedPatches}
+            linkConfig={linkConfig}
             auditIssues={auditIssues}
+            live={live}
+            onOpenLiveBridge={onOpenLiveBridge}
             onRemoveStagedPatch={onRemoveStagedPatch}
             onDiscardStagedPatches={onDiscardStagedPatches}
             onExportPatchedSnap={onExportPatchedSnap}

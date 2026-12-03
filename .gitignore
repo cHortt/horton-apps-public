@@ -19,6 +19,8 @@ __pycache__/
 # wing-rig Vite/TypeScript applet
 node_modules/
 wing-rig/dist/
+wing-rig/bridge/dist/
+wing-rig/bridge/.local/
 !wing-rig/package.json
 !wing-rig/package-lock.json
 !wing-rig/tsconfig.json

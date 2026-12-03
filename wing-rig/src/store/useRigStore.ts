@@ -1352,9 +1352,22 @@ export function useRigStore() {
     writeDismissedBuiltinRevision(null);
   }, [lockedReadOnly]);
 
+  const applyLiveRig = useCallback(
+    (incoming: RigDocument) => {
+      if (lockedReadOnly) return;
+      setRig(incoming);
+      if (stagedPatches.length === 0) {
+        setBaselineRig(cloneRigDocument(incoming));
+      }
+      setLinkConfig(inferConsoleLinkConfig(incoming));
+    },
+    [lockedReadOnly, stagedPatches.length],
+  );
+
   return {
     rig: effectiveRig,
     committedRig: rig,
+    applyLiveRig,
     baselineRig,
     baselineDiff,
     libraryEntries,

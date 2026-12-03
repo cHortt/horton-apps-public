@@ -1,0 +1,280 @@
+import type { RigDocument } from './rig';
+import type { StagedPatchEntry } from './patch';
+
+export type WingPrimitiveValue = string | number | boolean | null;
+
+/**
+ * Result of a Behringer WING UDP port 2222 discovery broadcast ("WING?").
+ * Format: WING,<ip>,<name>,<model>,<serial>,<firmware>
+ */
+export interface WingDiscoveryInfo {
+  ip: string;
+  port: number;
+  name: string;
+  model: string;
+  serial: string;
+  firmware: string;
+  discoveredAt: string;
+  simulated?: boolean;
+}
+
+/**
+ * Hardware-identity binding between a logical console node in RigDocument
+ * (e.g. "stage-wing", "foh-wing") and a physical (or simulated) WING console.
+ * Binding by serial number prevents DHCP IP changes from ever swapping consoles.
+ */
+export interface ConsoleBinding {
+  consoleNodeId: string;
+  serial: string;
+  expectedName: string;
+  model?: string;
+  mac?: string;
+  /** Optional static IP fallback for routed VLANs where UDP broadcast cannot reach */
+  staticIp?: string;
+  port?: number;
+  role?: 'stage' | 'foh' | 'other';
+}
+
+export type LiveConsoleConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'syncing'
+  | 'live'
+  | 'error';
+
+export interface LiveConsoleStatus {
+  consoleNodeId: string;
+  binding: ConsoleBinding;
+  state: LiveConsoleConnectionState;
+  mode: 'real' | 'simulator';
+  ip?: string;
+  port?: number;
+  name?: string;
+  model?: string;
+  serial?: string;
+  firmware?: string;
+  /** Reflects WING $syscfg.tcplock — when true, the console refuses remote changes */
+  tcpLocked?: boolean;
+  lastSyncedAt?: string;
+  lastChangeAt?: string;
+  error?: string;
+  stats?: {
+    activeInputs: number;
+    activeOutputs: number;
+    activeChannels: number;
+    namedBuses: number;
+  };
+}
+
+export interface LiveChangeEvent {
+  id: string;
+  timestamp: string;
+  consoleNodeId: string;
+  consoleName: string;
+  path: string;
+  previousValue?: WingPrimitiveValue;
+  value: WingPrimitiveValue;
+}
+
+export type WingWriteRisk = 'standard' | 'phantom48v' | 'output-routing' | 'headamp-gain';
+
+export interface WingParameterWrite {
+  path: string;
+  value: string | number | boolean;
+  summary: string;
+  risk: WingWriteRisk;
+}
+
+export interface LivePushConfirmations {
+  phantom48v?: boolean;
+  outputRouting?: boolean;
+  headampOwnership?: boolean;
+  acknowledgeDrift?: boolean;
+}
+
+export interface LiveDriftConflict {
+  consoleNodeId: string;
+  consoleName: string;
+  path: string;
+  expectedValue: WingPrimitiveValue;
+  liveValue: WingPrimitiveValue;
+  stagedValue: string | number | boolean;
+  summary: string;
+}
+
+export interface LivePushConsolePlan {
+  consoleNodeId: string;
+  consoleName: string;
+  ready: boolean;
+  blocker?: string;
+  tcpLocked?: boolean;
+  writes: Array<
+    WingParameterWrite & {
+      liveValue?: WingPrimitiveValue;
+      drifted?: boolean;
+    }
+  >;
+}
+
+export interface LivePushPreview {
+  previewId: string;
+  createdAt: string;
+  canPush: boolean;
+  blockers: string[];
+  consoles: LivePushConsolePlan[];
+  conflicts: LiveDriftConflict[];
+  risks: {
+    touchesPhantom48v: boolean;
+    touchesOutputRouting: boolean;
+    touchesNonHeadampOwner: boolean;
+    hasDriftConflicts: boolean;
+  };
+  totalWrites: number;
+}
+
+export interface LiveRollbackRecord {
+  id: string;
+  pushedAt: string;
+  summary: string;
+  consoleNodeIds: string[];
+  totalRestorableWrites: number;
+  rolledBackAt?: string;
+}
+
+export interface LiveArmSessionStatus {
+  armed: boolean;
+  expiresAt?: string;
+  pinConfigured: boolean;
+  readOnlyEnforced: boolean;
+  lockedOutUntil?: string;
+}
+
+export interface LiveBridgeHealth {
+  bridgeVersion: string;
+  mode: 'live' | 'simulator';
+  /** True when the bridge was started in strict --read-only mode (disables all console writes) */
+  readOnlyEnforced: boolean;
+  pinConfigured: boolean;
+  uptimeSec: number;
+  connectedClients: number;
+  consoles: LiveConsoleStatus[];
+  discoveredConsoles: WingDiscoveryInfo[];
+  recentChanges: LiveChangeEvent[];
+  rollbacks: LiveRollbackRecord[];
+}
+
+export type BridgeServerMessage =
+  | {
+      type: 'hello';
+      health: LiveBridgeHealth;
+      rig: RigDocument;
+      session: LiveArmSessionStatus;
+    }
+  | {
+      type: 'rig_state';
+      rig: RigDocument;
+      source: 'live-console' | 'layer2-edit' | 'initial';
+      consoleNodeId?: string;
+      updatedAt: string;
+    }
+  | {
+      type: 'health';
+      health: LiveBridgeHealth;
+    }
+  | {
+      type: 'live_change';
+      event: LiveChangeEvent;
+    }
+  | {
+      type: 'arm_status';
+      session: LiveArmSessionStatus;
+      message?: string;
+    }
+  | {
+      type: 'push_preview';
+      requestId: string;
+      preview: LivePushPreview;
+    }
+  | {
+      type: 'push_result';
+      requestId: string;
+      ok: boolean;
+      error?: string;
+      pushedConsoleIds?: string[];
+      totalWrites?: number;
+      rollback?: LiveRollbackRecord;
+    }
+  | {
+      type: 'rollback_result';
+      requestId: string;
+      ok: boolean;
+      error?: string;
+      rollbackId: string;
+      restoredWrites?: number;
+    }
+  | {
+      type: 'error';
+      code: string;
+      message: string;
+    }
+  | {
+      type: 'pong';
+      ts: number;
+    };
+
+export type BridgeClientMessage =
+  | { type: 'ping'; ts: number }
+  | { type: 'discover' }
+  | { type: 'sync_now'; consoleNodeId?: string }
+  | {
+      type: 'bind_console';
+      binding: ConsoleBinding;
+    }
+  | {
+      type: 'unbind_console';
+      consoleNodeId: string;
+    }
+  | {
+      type: 'update_layer2_rig';
+      rig: RigDocument;
+    }
+  | {
+      type: 'setup_pin';
+      newPin: string;
+      currentPin?: string;
+    }
+  | {
+      type: 'arm_session';
+      pin: string;
+    }
+  | {
+      type: 'disarm_session';
+    }
+  | {
+      type: 'preview_push';
+      requestId: string;
+      entries: StagedPatchEntry[];
+      headampOwnerConsoleId?: string;
+      /** Map of consoleNodeId -> { dottedPath: expectedValueFromUI } for external desk drift detection */
+      expectedValues?: Record<string, Record<string, WingPrimitiveValue>>;
+    }
+  | {
+      type: 'execute_push';
+      requestId: string;
+      entries: StagedPatchEntry[];
+      headampOwnerConsoleId?: string;
+      expectedValues?: Record<string, Record<string, WingPrimitiveValue>>;
+      confirmations: LivePushConfirmations;
+    }
+  | {
+      type: 'rollback_push';
+      requestId: string;
+      rollbackId: string;
+    }
+  | {
+      /** Simulator-only test helper to trigger a simulated desk knob/label change */
+      type: 'sim_mutate';
+      consoleNodeId: string;
+      path: string;
+      value: string | number | boolean;
+    };

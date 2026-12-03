@@ -13,17 +13,24 @@ import {
 import type { RigDocument } from '../../schema/rig';
 import type {
   ConsoleBaselineMeta,
+  ConsoleLinkConfig,
   PathAuditIssue,
   StagedPatchEntry,
 } from '../../schema/patch';
+import type { LiveBridgeController } from '../../store/useLiveBridge';
 import { resolveNodeName } from '../../schema/helpers';
 import { buildDefaultSnapExportName } from '../../parser/snapPatcher';
+import { LivePushPanel } from './LivePushPanel';
 
 interface SnapExportViewProps {
   rig: RigDocument;
+  committedRig: RigDocument;
   baselines: Record<string, ConsoleBaselineMeta>;
   stagedPatches: StagedPatchEntry[];
+  linkConfig: ConsoleLinkConfig;
   auditIssues: PathAuditIssue[];
+  live?: LiveBridgeController;
+  onOpenLiveBridge?: () => void;
   onRemoveStagedPatch: (patchId: string) => void;
   onDiscardStagedPatches: (consoleNodeId?: string) => void;
   onExportPatchedSnap: (
@@ -36,9 +43,13 @@ interface SnapExportViewProps {
 
 export function SnapExportView({
   rig,
+  committedRig,
   baselines,
   stagedPatches,
+  linkConfig,
   auditIssues,
+  live,
+  onOpenLiveBridge,
   onRemoveStagedPatch,
   onDiscardStagedPatches,
   onExportPatchedSnap,
@@ -105,6 +116,17 @@ export function SnapExportView({
 
   return (
     <div className="space-y-4">
+      {live && onOpenLiveBridge && (
+        <LivePushPanel
+          committedRig={committedRig}
+          stagedPatches={stagedPatches}
+          linkConfig={linkConfig}
+          live={live}
+          onDiscardStagedPatches={onDiscardStagedPatches}
+          onOpenLiveBridge={onOpenLiveBridge}
+        />
+      )}
+
       {/* Lossless Guarantee Banner */}
       <div className="flex items-start gap-2.5 rounded-[2px] border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200">
         <ShieldCheck className="w-4 h-4 mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />

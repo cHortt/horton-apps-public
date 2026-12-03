@@ -66,6 +66,8 @@ APPLETS = {
         r"fixtures/snapshots/README\.md",
         r"fixtures/snapshots/[A-Za-z0-9][A-Za-z0-9._-]*\.snap",
         r"src/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*\.(?:ts|tsx|css|svg)",
+        r"bridge/README\.md",
+        r"bridge/(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*\.ts",
     ],
 }
 

@@ -9,7 +9,11 @@
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "bridge:build": "esbuild bridge/server.ts bridge/probe.ts --bundle --platform=node --format=esm --target=node22 --outdir=bridge/dist --out-extension:.js=.mjs",
+    "bridge:start": "npm run bridge:build && node bridge/dist/server.mjs",
+    "bridge:sim": "npm run bridge:build && node bridge/dist/server.mjs --sim",
+    "bridge:probe": "npm run bridge:build && node bridge/dist/probe.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.6.0",

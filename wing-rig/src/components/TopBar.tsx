@@ -13,6 +13,7 @@ import {
   PanelRightOpen,
   Plus,
   Printer,
+  Radio,
   Search,
   Share2,
   Sliders,
@@ -26,6 +27,7 @@ import type { RigDocument, SearchHit } from '../schema/rig';
 import { searchRig } from '../schema/helpers';
 import type { AppViewMode } from '../store/useRigStore';
 import type { ShareSource } from '../store/shareLink';
+import type { LiveConnectionState } from '../store/useLiveBridge';
 
 interface TopBarProps {
   rig: RigDocument;
@@ -39,12 +41,18 @@ interface TopBarProps {
   auditAlertCount: number;
   diffCount: number;
   libraryCount: number;
+  liveConnectionState: LiveConnectionState;
+  liveMode?: 'live' | 'simulator';
+  liveArmed?: boolean;
+  liveConsoleCount: number;
+  boundConsoleCount: number;
   onToggleTheme: () => void;
   onToggleInspector: () => void;
   onToggleEditMode: () => void;
   onUpdateRigName: (name: string) => void;
   onToggleView: (view: AppViewMode) => void;
   onOpenLibrary: () => void;
+  onOpenLiveBridge: () => void;
   onOpenSnapImport: () => void;
   onOpenAddGear: () => void;
   onOpenShare: () => void;
@@ -65,12 +73,18 @@ export function TopBar({
   auditAlertCount,
   diffCount,
   libraryCount,
+  liveConnectionState,
+  liveMode,
+  liveArmed,
+  liveConsoleCount,
+  boundConsoleCount,
   onToggleTheme,
   onToggleInspector,
   onToggleEditMode,
   onUpdateRigName,
   onToggleView,
   onOpenLibrary,
+  onOpenLiveBridge,
   onOpenSnapImport,
   onOpenAddGear,
   onOpenShare,
@@ -448,6 +462,31 @@ export function TopBar({
                     <button
                       type="button"
                       onClick={() => {
+                        onOpenLiveBridge();
+                        setMobileMenuOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/70 cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Radio
+                          className={`w-3.5 h-3.5 ${
+                            liveConnectionState === 'connected'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        />
+                        <span>Live Console Bridge</span>
+                      </span>
+                      {liveConnectionState === 'connected' && (
+                        <span className="rounded-[1px] bg-emerald-600 dark:bg-emerald-500 px-1.5 py-0 font-mono text-[10px] font-bold text-white dark:text-slate-950">
+                          {liveMode === 'simulator' ? 'SIM' : `${liveConsoleCount}/${boundConsoleCount}`}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
                         onOpenShare();
                         setMobileMenuOpen(false);
                       }}
@@ -775,6 +814,57 @@ export function TopBar({
                 {diffCount > 0 && (
                   <span className="rounded-[1px] bg-amber-500 px-1.5 py-0 font-mono text-[10px] font-bold text-slate-950">
                     {diffCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenLiveBridge}
+                title={
+                  liveConnectionState === 'connected'
+                    ? liveArmed
+                      ? `Live Bridge ARMED (${liveConsoleCount}/${boundConsoleCount} console(s) synced) — click to disarm or manage`
+                      : `Live Read-Only Bridge connected (${liveConsoleCount}/${boundConsoleCount} console(s) synced)`
+                    : 'Connect to local WING LAN Bridge for live console sync & staged push'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-[2px] border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  liveConnectionState === 'connected'
+                    ? liveArmed
+                      ? 'border-amber-500 bg-amber-100 text-amber-950 hover:bg-amber-200 dark:border-amber-500 dark:bg-amber-950/80 dark:text-amber-200'
+                      : liveMode === 'simulator'
+                        ? 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-600/80 dark:bg-amber-950/60 dark:text-amber-200'
+                        : 'border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-600/80 dark:bg-emerald-950/60 dark:text-emerald-200'
+                    : liveConnectionState === 'reconnecting' || liveConnectionState === 'connecting'
+                      ? 'border-sky-400 bg-sky-50 text-sky-900 dark:border-sky-700 dark:bg-sky-950/60 dark:text-sky-200'
+                      : 'border-slate-300 bg-white text-slate-800 hover:border-sky-500 hover:bg-sky-50/60 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:border-sky-500'
+                }`}
+              >
+                {liveConnectionState === 'connected' ? (
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      liveArmed || liveMode === 'simulator'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-emerald-500 animate-pulse'
+                    }`}
+                  />
+                ) : (
+                  <Radio className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                )}
+                <span>
+                  {liveConnectionState === 'connected'
+                    ? liveArmed
+                      ? 'ARMED'
+                      : liveMode === 'simulator'
+                        ? 'Sim Live'
+                        : 'Live'
+                    : liveConnectionState === 'reconnecting'
+                      ? 'Reconnecting'
+                      : 'Live'}
+                </span>
+                {liveConnectionState === 'connected' && boundConsoleCount > 0 && (
+                  <span className="rounded-[1px] bg-white/80 dark:bg-slate-900/70 px-1 py-0 font-mono text-[10px] font-bold">
+                    {liveConsoleCount}/{boundConsoleCount}
                   </span>
                 )}
               </button>
