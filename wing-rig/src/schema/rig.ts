@@ -119,6 +119,7 @@ export interface MixBusSummary {
   rawName: string;
   mono: boolean;
   muted: boolean;
+  faderDb?: number;
   colorIndex?: number;
   tags?: string;
   /** For MON buses: resolved source string like "BUS.7" or "MAIN.1" */
@@ -143,6 +144,17 @@ export interface ConsoleChannelStrip {
   rawName: string;
   resolvedName: string;
   clink: boolean;
+  muted?: boolean;
+  faderDb?: number;
+  trimDb?: number;
+  hpfOn?: boolean;
+  hpfFreqHz?: number;
+  gateOn?: boolean;
+  gateModel?: string;
+  compOn?: boolean;
+  compModel?: string;
+  preInsert?: string;
+  postInsert?: string;
   colorIndex?: number;
   tags?: string;
   sourceGroup: string;

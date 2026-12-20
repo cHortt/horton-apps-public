@@ -149,6 +149,49 @@ export interface LiveArmSessionStatus {
   lockedOutUntil?: string;
 }
 
+export type MeterEntityKind = 'ch' | 'aux' | 'bus' | 'main' | 'mtx';
+
+export interface LiveMeterStageReading {
+  /** Short-window peak level in dBFS (floor -90) */
+  peakDb: number;
+  /** Short-window RMS level in dBFS (floor -90) */
+  rmsDb: number;
+}
+
+export interface LiveMeterReading {
+  kind: MeterEntityKind;
+  /** 1-based channel/aux/bus/main/mtx index */
+  index: number;
+  /** Input / preamp stage (channels & auxes) */
+  inputDb: number;
+  /** Pre-fader stage peak/RMS dBFS */
+  preFaderDb: number;
+  /** Post-fader stage peak/RMS dBFS */
+  postFaderDb: number;
+  /** Short-window peak across primary stage (post-fader for active, pre-fader fallback info in stages) */
+  peakDb: number;
+  /** Short-window RMS dBFS */
+  rmsDb: number;
+  /** Optional stage breakdown for detailed diagnostics */
+  stages?: {
+    input?: LiveMeterStageReading;
+    preFader: LiveMeterStageReading;
+    postFader: LiveMeterStageReading;
+  };
+  /** True when peak exceeds signal presence threshold (-60 dBFS) */
+  signalPresent: boolean;
+  /** True when peak hits or exceeds clip threshold (-0.5 dBFS) */
+  clip: boolean;
+}
+
+export interface LiveConsoleMeters {
+  consoleNodeId: string;
+  timestamp: string;
+  windowMs: number;
+  sampleCount: number;
+  readings: LiveMeterReading[];
+}
+
 export interface LiveBridgeHealth {
   bridgeVersion: string;
   mode: 'live' | 'simulator';
@@ -157,6 +200,8 @@ export interface LiveBridgeHealth {
   pinConfigured: boolean;
   uptimeSec: number;
   connectedClients: number;
+  meterSubscribers?: number;
+  meterStreamingActive?: boolean;
   consoles: LiveConsoleStatus[];
   discoveredConsoles: WingDiscoveryInfo[];
   recentChanges: LiveChangeEvent[];
@@ -184,6 +229,10 @@ export type BridgeServerMessage =
   | {
       type: 'live_change';
       event: LiveChangeEvent;
+    }
+  | {
+      type: 'meters';
+      consoles: LiveConsoleMeters[];
     }
   | {
       type: 'arm_status';
@@ -226,6 +275,8 @@ export type BridgeClientMessage =
   | { type: 'ping'; ts: number }
   | { type: 'discover' }
   | { type: 'sync_now'; consoleNodeId?: string }
+  | { type: 'subscribe_meters'; intervalMs?: number }
+  | { type: 'unsubscribe_meters' }
   | {
       type: 'bind_console';
       binding: ConsoleBinding;
