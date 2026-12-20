@@ -76,6 +76,7 @@ const MAX_RING_SAMPLES_PER_KEY = 48;
 
 interface TimedMeterSample {
   tsMs: number;
+  seq: number;
   inputDb: number;
   preFaderDb: number;
   postFaderDb: number;
@@ -203,6 +204,7 @@ export class WingTcpClient extends EventEmitter {
 
   private meterStreamingEnabled = false;
   private meterReqSeq = 1;
+  private meterFrameSeq = 0;
   private meterDescriptors: WingMeterDescriptor[] = buildDefaultMeterDescriptors();
   private readonly meterRing = new Map<string, TimedMeterSample[]>();
   private readonly meterMeta = new Map<string, { kind: WingMeterSample['kind']; index: number }>();
@@ -308,6 +310,7 @@ export class WingTcpClient extends EventEmitter {
     windowMs?: number;
     filter?: (kind: WingMeterSample['kind'], index: number) => boolean;
     nowMs?: number;
+    minSeq?: number;
   }): {
     timestamp: string;
     windowMs: number;
@@ -317,6 +320,7 @@ export class WingTcpClient extends EventEmitter {
     const nowMs = options?.nowMs ?? Date.now();
     const windowMs = Math.max(50, Math.min(this.meterRetentionMs, options?.windowMs ?? 400));
     const cutoff = nowMs - windowMs;
+    const minSeq = options?.minSeq ?? 0;
     const readings: LiveMeterReading[] = [];
     let maxSampleCount = 0;
 
@@ -325,8 +329,9 @@ export class WingTcpClient extends EventEmitter {
       if (!meta) continue;
       if (options?.filter && !options.filter(meta.kind, meta.index)) continue;
 
-      const inWindow = samples.filter((s) => s.tsMs >= cutoff);
-      const effective = inWindow.length > 0 ? inWindow : samples.slice(-1);
+      const inWindow = samples.filter((s) => s.tsMs >= cutoff && s.seq >= minSeq);
+      const effective =
+        inWindow.length > 0 ? inWindow : minSeq > 0 ? [] : samples.slice(-1);
       if (effective.length === 0) continue;
 
       if (effective.length > maxSampleCount) {
@@ -381,7 +386,7 @@ export class WingTcpClient extends EventEmitter {
   /**
    * On-demand short-window meter sampler for `/api/v1/meters` and `/mcp`.
    * If meter streaming is already warm with enough fresh samples, returns immediately;
-   * otherwise runs a bounded burst of Channel 3 requests and stops cleanly afterwards.
+   * otherwise runs a bounded burst of Channel 3 requests and aggregates strictly those fresh frames.
    */
   async sampleMeters(options?: {
     windowMs?: number;
@@ -408,6 +413,7 @@ export class WingTcpClient extends EventEmitter {
     }
 
     // Collect 3 fresh Channel 3 frames spaced gently across min(windowMs, 300ms)
+    const minSeq = this.meterFrameSeq + 1;
     const targetFrames = 3;
     const spacingMs = Math.max(40, Math.min(90, Math.floor(windowMs / targetFrames)));
     let receivedFrames = 0;
@@ -445,7 +451,11 @@ export class WingTcpClient extends EventEmitter {
       timeoutId.unref?.();
     });
 
-    return this.getMeterSnapshot({ windowMs, filter: options?.filter });
+    return this.getMeterSnapshot({
+      windowMs,
+      filter: options?.filter,
+      minSeq: receivedFrames > 0 ? minSeq : 0,
+    });
   }
 
   /**
@@ -616,6 +626,7 @@ export class WingTcpClient extends EventEmitter {
   private handleMeterFrame(frame: WingMeterResponseFrame): void {
     const nowMs = Date.now();
     const cutoff = nowMs - this.meterRetentionMs;
+    const frameSeq = ++this.meterFrameSeq;
 
     for (const sample of frame.samples) {
       const key = `${sample.kind}:${sample.index}`;
@@ -629,6 +640,7 @@ export class WingTcpClient extends EventEmitter {
       }
       ring.push({
         tsMs: nowMs,
+        seq: frameSeq,
         inputDb: sample.inputDb,
         preFaderDb: sample.preFaderDb,
         postFaderDb: sample.postFaderDb,
