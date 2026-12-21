@@ -7,6 +7,7 @@ import { validateRigDocument } from '../../src/schema/helpers';
 import { parseWingSnap } from '../../src/parser/wingSnapParser';
 import { applySnapMerge } from '../../src/parser/merge';
 import type { StoredPinHash } from '../security/pinAuth';
+import type { StoredAgentTokenHash } from '../security/agentAuth';
 
 export interface BridgePersistedConfig {
   bindings: ConsoleBinding[];
@@ -14,6 +15,8 @@ export interface BridgePersistedConfig {
   staticTargets: Array<{ host: string; port?: number }>;
   /** Salted scrypt PIN hash for arming live writes (never stored as plaintext) */
   pinHash?: StoredPinHash;
+  /** Salted scrypt hash for read-only /api/v1/* and /mcp bearer auth (never stored as plaintext) */
+  agentTokenHash?: StoredAgentTokenHash;
 }
 
 export interface BridgeStoreOptions {
@@ -28,7 +31,7 @@ export interface BridgeStoreOptions {
  * Shared booth rig store hosted on the LAN bridge.
  *
  * - Persists Layer 2 annotations, manual gear, canvas layout, console hardware bindings,
- *   and salted PIN hash on disk.
+ *   salted PIN hash, and salted agent API hash on disk.
  * - Merges live Layer 1 console state through the canonical parseWingSnap() + applySnapMerge()
  *   pipeline so user annotations and manual hardware are never overwritten.
  */
@@ -68,6 +71,15 @@ export class BridgeStore {
 
   setPinHash(hash: StoredPinHash): void {
     this.config.pinHash = hash;
+    this.saveConfig();
+  }
+
+  getAgentTokenHash(): StoredAgentTokenHash | null {
+    return this.config.agentTokenHash ?? null;
+  }
+
+  setAgentTokenHash(hash: StoredAgentTokenHash): void {
+    this.config.agentTokenHash = hash;
     this.saveConfig();
   }
 
@@ -179,6 +191,13 @@ export class BridgeStore {
           typeof raw.pinHash.derivedHex === 'string'
         ) {
           this.config.pinHash = raw.pinHash;
+        }
+        if (
+          raw.agentTokenHash &&
+          typeof raw.agentTokenHash.saltHex === 'string' &&
+          typeof raw.agentTokenHash.derivedHex === 'string'
+        ) {
+          this.config.agentTokenHash = raw.agentTokenHash;
         }
       } catch {
         // Keep empty config if local file is unreadable

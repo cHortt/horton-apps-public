@@ -12,9 +12,9 @@ WING Rig Visualizer extends from an offline `.snap` documentation and patching t
 
 | Phase | Scope | Console Writes? | Key Capabilities |
 |---|---|---|---|
-| **Phase 1** *(Complete)* | **Live Read-Only Mirror & Shared Booth Rig** | **Disabled (Read-Only Default)** | LAN bridge (`wing-rig/bridge/`) discovers WING consoles via UDP `2222`, connects via Native TCP `2222`, syncs Layer 1 routing/labels/gains/`+48V`/mutes/strips/buses live into `RigDocument`, persists shared Layer 2 annotations on disk for all booth devices, ships a fixture-backed Mock WING Simulator and read-only `wing-probe` diagnostic CLI. |
+| **Phase 1** *(Complete)* | **Live Read-Only Mirror, Shared Booth Rig, Ch 3 Metering & Agent API/MCP** | **Disabled (Read-Only Default)** | LAN bridge (`wing-rig/bridge/`) discovers WING consoles via UDP `2222`, connects via Native TCP `2222`, syncs Layer 1 routing/labels/gains/`+48V`/mutes/faders/strips/buses/DCAs live into `RigDocument`, streams opt-in Channel 3 (`0xdf 0xd3`) peak+RMS meters to `ConsoleStripsView`, persists shared Layer 2 annotations on disk, and exposes bearer-authenticated read-only `/api/v1/*` REST & Streamable HTTP `/mcp` diagnostic tools. |
 | **Phase 2** *(Complete)* | **Staged "Push to Console" from Patch Studio** | **PIN-Armed & Diff-Gated** | Compile Patch Studio's existing `SnapPatchOp[]` queue directly into Native TCP `2222` writes per target console (`stage-wing`, `foh-wing`), with bridge-enforced PIN unlock + auto-lock timeout, pre-push drift/conflict checks, explicit confirmation gates for `+48V` / output routing / headamp ownership, and automatic pre-push rollback snapshots. |
-| **Phase 3** *(Optional)* | **Selective Live Mixing & Real-Time Metering** | **PIN-Armed** | Opt-in live mutes, preamp gain, bus send toggles/levels, and real-time Channel 3 (`0xdf 0xd3`) UDP metering indicators on the schematic canvas and `ConsoleStripsView`. |
+| **Phase 3** *(Future)* | **Selective Live Mixing Controls** | **PIN-Armed** | Opt-in live mutes, preamp gain, and bus send level controls from booth UI with strict PIN-armed safety guardrails. |
 
 ---
 
@@ -53,7 +53,7 @@ flowchart LR
 ### Why Native TCP `2222` Instead of OSC (`UDP 2223`)?
 - **No single-subscriber conflict:** Behringer WING only allows **one** active OSC subscription on UDP `2223`. Using OSC would fight with Bitfocus Companion / Stream Deck or other OSC controllers. Native TCP `2222` (the same protocol used by WING Edit, WING Q, and Mixing Station) supports up to **24 simultaneous connected clients**, each receiving real-time console changes automatically.
 - **Reliable transport:** TCP prevents packet loss during large initial I/O and routing state reads.
-- **Future metering:** Native Channel 3 (`0xdf 0xd3`) supports compact binary metering streams without polling loops.
+- **Live metering (Channel 3 / `0xdf 0xd3`):** Native Channel 3 (`WING_CH_METERS`) delivers compact signed 8.8 fixed-point dBFS frames on demand (only when UI clients opt in via `subscribe_meters` or `/api/v1/meters` / `/mcp` samples a short window), keeping idle TCP `2222` connections quiet.
 
 ### Verified Wire Format (from Behringer WING Remote Protocols Spec)
 - **Discovery (`UDP 2222`):**
@@ -122,3 +122,32 @@ Because `cHortt/horton-apps-public` is a public repository:
 2. **Safe On-Site Verification (`npm run bridge:probe`):**
    - Standalone **100% read-only** CLI tool to run on the church booth/stage LAN off-hours.
    - Discovers real WING consoles over UDP `2222`, tests the TCP `2222` `0xdf 0xd1` handshake, verifies `$syscfg.tcplock` and sample node reads (`io.in`, `ch`, `bus`), and prints a diagnostic report before Phase 2 writes are ever enabled.
+
+---
+
+## 9. Live Metering (Ch 3), Authenticated `/api/v1/*` & Read-Only `/mcp` Diagnostics
+
+### 9.1 Native Channel 3 Metering (`WING_CH_METERS`, `0xdf 0xd3`)
+- **Opt-In & On-Demand Only:** `WingTcpClient` transmits zero Channel 3 requests on idle connections. Throttled polling (~10 Hz) activates only while at least one WebSocket client has opted in via `{ type: "subscribe_meters" }` (e.g. `ConsoleStripsView`), or for a brief bounded burst during `/api/v1/meters` or `/api/v1/diagnose` sampling.
+- **Rolling Window Peak + RMS:** Incoming signed 8.8 fixed-point dBFS samples (`input`, `preFader`, `postFader`) are retained in a lightweight ~2 s ring buffer per channel/aux/bus/main/matrix for non-blocking short-window peak & RMS dBFS calculations, signal-presence (`> -60 dBFS`), and clip (`>= -0.5 dBFS`) detection.
+- **UI Live Meter Bars:** When connected to a local bridge, `ConsoleStripsView` subscribes automatically (with an explicit **Live Meters ON/OFF** toggle and clean unsubscribe on unmount/disconnect) and renders smooth dBFS bars with pre-fader ghost indicators when a channel is muted with live incoming audio. Static GitHub Pages deployments remain 100% offline with zero automatic network calls.
+
+### 9.2 Constant-Time Salted-Hash Bearer Auth
+- Every `/api/v1/*` and `/mcp` route requires `Authorization: Bearer <credential>`, verified via `crypto.timingSafeEqual` against a salted `scrypt` hash (`bridge/security/agentAuth.ts`). Missing, malformed, or invalid credentials always return HTTP `401 Unauthorized`.
+- **Provisioning precedence:**
+  1. CLI `--agent-token` or env `WING_BRIDGE_AGENT_TOKEN` (hashed immediately; persisted as a salted hash in `bridge/.local/bridge-config.json` when `--data-dir` is active; never logged in live mode).
+  2. Persisted salted hash loaded from `bridge/.local/bridge-config.json`.
+  3. `--sim` simulator mode **only**: falls back to a deterministic offline dev credential printed in the simulator startup banner (**never** active in live mode; live mode fails closed with `401` if unconfigured).
+
+### 9.3 Strictly Read-Only REST & Streamable HTTP MCP Endpoints
+Both `/api/v1/*` and `/mcp` share the exact same `AgentReadOnlyService` (`bridge/api/agentService.ts`) and cross-console signal-flow diagnostic engine (`bridge/api/diagnostics.ts`) with **zero console write paths**:
+- `GET /api/v1/health` — authenticated bridge status, mode, bound console summary, and meter streaming state.
+- `GET /api/v1/rig` (and MCP `get_rig`) — Layer 1 + Layer 2 `RigDocument` plus `LiveConsoleStatus[]` (supports `?compact=1` / `compact: true`).
+- `GET /api/v1/meters` (and MCP `get_meters`) — short-window peak + RMS dBFS readings with optional `consoleId`, `channels`, and `windowMs`.
+- `GET` / `POST /api/v1/diagnose` (and MCP `diagnose_signal_flow`) — resolves natural-language or channel queries (`"keys"`, `"ch 12"`, `"lead vox"`, `"stage-wing ch 11"`) across both `stage-wing` and `foh-wing`, inspects headamp/preamp, AES50 split transport, strip settings/DCA/mute-groups/sends, and live input/pre/post/bus meters, and returns ranked candidate root causes (`channel_muted`, `fader_at_infinity`, `no_input_signal`, `unrouted_source`, `bus_send_off`, `bus_muted`, `console_disconnected`, `signal_healthy`, etc.).
+
+### 9.4 Private Remote Access via Tailscale Serve
+For private off-LAN diagnostic access over HTTPS without opening inbound firewall ports:
+1. Run `wing-bridge` with `WING_BRIDGE_AGENT_TOKEN` set (e.g., `export WING_BRIDGE_AGENT_TOKEN=$(openssl rand -hex 24)`) and `--host 127.0.0.1 --port 8765 --read-only`.
+2. Publish privately to your tailnet with `tailscale serve --bg http://127.0.0.1:8765` (never `tailscale funnel`), exposing `https://wing-bridge.tailnet-example.ts.net/mcp` and `https://wing-bridge.tailnet-example.ts.net/api/v1/*` strictly to authorized tailnet peers holding the bearer credential.
+

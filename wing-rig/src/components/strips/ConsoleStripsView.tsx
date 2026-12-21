@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowRight,
   Columns2,
   GitBranch,
@@ -10,9 +11,15 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import type { LiveMeterReading } from '../../schema/live';
 import type { HardwareNode, PortGroupCode, RigDocument, TraceTarget } from '../../schema/rig';
 import { WING_COLORS, type PatchPrefillIntent } from '../../schema/patch';
 import { formatGain, resolveBusName, resolveNodeName } from '../../schema/helpers';
+import {
+  formatMeterDb,
+  meterDbToPercent,
+  type ConsoleMetersMap,
+} from '../../store/useLiveBridge';
 import {
   buildConsoleStripRows,
   padSlot,
@@ -23,6 +30,11 @@ import {
 interface ConsoleStripsViewProps {
   rig: RigDocument;
   lockedReadOnly: boolean;
+  liveConnected?: boolean;
+  metersSubscribed?: boolean;
+  metersByConsole?: ConsoleMetersMap;
+  onSubscribeMeters?: (intervalMs?: number) => void;
+  onUnsubscribeMeters?: () => void;
   onTraceOnSchematic: (target: TraceTarget) => void;
   onPatchHere?: (intent: PatchPrefillIntent) => void;
 }
@@ -53,6 +65,63 @@ function getWingColorHex(colorIndex?: number): string {
   return WING_COLOR_MAP.get(colorIndex) ?? '#64748b';
 }
 
+function StripMeterBar({
+  reading,
+  muted,
+  compact = false,
+}: {
+  reading?: LiveMeterReading;
+  muted?: boolean;
+  compact?: boolean;
+}) {
+  const postDb = reading?.postFaderDb ?? -90;
+  const preDb = reading?.preFaderDb ?? -90;
+  const postPct = meterDbToPercent(postDb);
+  const prePct = meterDbToPercent(preDb);
+  const hasPreOnly = postPct <= 0 && prePct > 2;
+  const clip = Boolean(reading?.clip);
+
+  const barColorClass = clip
+    ? 'bg-rose-500'
+    : postDb >= -6
+      ? 'bg-amber-500'
+      : 'bg-emerald-500';
+
+  const title = reading
+    ? `Post-fader: ${formatMeterDb(postDb)} dBFS (RMS ${formatMeterDb(reading.rmsDb)}) · Pre-fader: ${formatMeterDb(preDb)} dBFS`
+    : 'Awaiting live meter sample';
+
+  return (
+    <div className={`flex items-center gap-1.5 ${compact ? 'min-w-[116px]' : 'w-full'}`} title={title}>
+      <div className="relative h-2 flex-1 overflow-hidden rounded-[1px] border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900">
+        {hasPreOnly && (
+          <div
+            style={{ width: `${prePct}%` }}
+            className="absolute inset-y-0 left-0 bg-sky-400/35 dark:bg-sky-400/30 transition-[width] duration-75 ease-out"
+          />
+        )}
+        <div
+          style={{ width: `${postPct}%` }}
+          className={`relative h-full ${barColorClass} transition-[width] duration-75 ease-out`}
+        />
+      </div>
+      <span
+        className={`w-9 shrink-0 text-right font-mono text-[9.5px] tabular-nums ${
+          clip
+            ? 'font-bold text-rose-600 dark:text-rose-400'
+            : hasPreOnly
+              ? 'text-sky-600 dark:text-sky-400'
+              : postPct > 0
+                ? 'text-slate-700 dark:text-slate-200'
+                : 'text-slate-400 dark:text-slate-600'
+        }`}
+      >
+        {clip ? 'CLIP' : hasPreOnly && muted ? 'PRE' : formatMeterDb(postDb)}
+      </span>
+    </div>
+  );
+}
+
 interface ConsoleBoardProps {
   rig: RigDocument;
   consoleNode: HardwareNode;
@@ -62,6 +131,8 @@ interface ConsoleBoardProps {
   showVacant: boolean;
   layoutMode: 'banks' | 'table';
   lockedReadOnly: boolean;
+  showMeters: boolean;
+  consoleMeters?: Record<string, LiveMeterReading>;
   onTraceOnSchematic: (target: TraceTarget) => void;
   onPatchHere?: (intent: PatchPrefillIntent) => void;
 }
@@ -75,6 +146,8 @@ function ConsoleStripBoard({
   showVacant,
   layoutMode,
   lockedReadOnly,
+  showMeters,
+  consoleMeters,
   onTraceOnSchematic,
   onPatchHere,
 }: ConsoleBoardProps) {
@@ -209,6 +282,7 @@ function ConsoleStripBoard({
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b111d] font-mono text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <th className="py-2 px-3 w-20">Strip</th>
                 <th className="py-2 px-3">Console Label</th>
+                {showMeters && <th className="py-2 px-3 w-36">Live Level</th>}
                 <th className="py-2 px-3">Input Patch &amp; Physical Origin</th>
                 <th className="py-2 px-3 w-32">Preamp / Mode</th>
                 <th className="py-2 px-3">Bus &amp; Main Routing</th>
@@ -225,6 +299,11 @@ function ConsoleStripBoard({
                         {stripCode}
                       </td>
                       <td className="py-1.5 px-3 italic text-slate-400 dark:text-slate-500">Vacant</td>
+                      {showMeters && (
+                        <td className="py-1.5 px-3 font-mono text-[10px] text-slate-400 dark:text-slate-600">
+                          —
+                        </td>
+                      )}
                       <td className="py-1.5 px-3 font-mono text-[11px] text-slate-400 dark:text-slate-600">
                         OFF
                       </td>
@@ -259,6 +338,7 @@ function ConsoleStripBoard({
                 const gain = origin?.gainDb ?? row.source?.channel.gainDb;
                 const mode = origin?.mode ?? row.source?.channel.mode;
                 const isOverride = Boolean(s.rawName && s.rawName.trim() !== '' && !s.clink);
+                const meterReading = consoleMeters?.[`${row.kind}:${row.index}`];
 
                 return (
                   <tr
@@ -281,6 +361,11 @@ function ConsoleStripBoard({
                         <span className="font-semibold text-slate-900 dark:text-slate-100">
                           {s.resolvedName}
                         </span>
+                        {s.muted && (
+                          <span className="rounded-[1px] bg-rose-100 dark:bg-rose-950/80 border border-rose-300 dark:border-rose-700 px-1 py-0 font-mono text-[9.5px] font-bold text-rose-700 dark:text-rose-300">
+                            MUTE
+                          </span>
+                        )}
                         {isOverride && (
                           <span
                             title="Custom console strip name (not inheriting source clink)"
@@ -291,6 +376,11 @@ function ConsoleStripBoard({
                         )}
                       </div>
                     </td>
+                    {showMeters && (
+                      <td className="py-2 px-3">
+                        <StripMeterBar reading={meterReading} muted={s.muted} compact />
+                      </td>
+                    )}
                     <td className="py-2 px-3">
                       <div className="font-mono text-[11px] text-slate-700 dark:text-slate-200">
                         {origin?.chainLabel ?? `${s.sourceGroup}.${s.sourceSlot}`}
@@ -424,6 +514,7 @@ function ConsoleStripBoard({
                   const phantom = Boolean(origin?.phantom48v ?? row.source?.channel.phantom48v);
                   const gain = origin?.gainDb ?? row.source?.channel.gainDb;
                   const mode = origin?.mode ?? row.source?.channel.mode;
+                  const meterReading = consoleMeters?.[`${row.kind}:${row.index}`];
 
                   return (
                     <div
@@ -438,6 +529,11 @@ function ConsoleStripBoard({
                               {stripCode}
                             </span>
                             <div className="flex items-center gap-1 font-mono text-[9.5px]">
+                              {s.muted && (
+                                <span className="rounded-[1px] bg-rose-100 dark:bg-rose-950 px-1 font-bold text-rose-700 dark:text-rose-300">
+                                  MUTE
+                                </span>
+                              )}
                               {mode === 'ST' && (
                                 <span className="rounded-[1px] bg-sky-100 dark:bg-sky-950 px-1 font-bold text-sky-700 dark:text-sky-300">
                                   ST
@@ -468,6 +564,12 @@ function ConsoleStripBoard({
                           {origin?.cableTag && (
                             <div className="font-mono text-[9.5px] text-sky-700 dark:text-sky-400 truncate">
                               Cable: {origin.cableTag}
+                            </div>
+                          )}
+
+                          {showMeters && (
+                            <div className="pt-1">
+                              <StripMeterBar reading={meterReading} muted={s.muted} />
                             </div>
                           )}
                         </div>
@@ -518,6 +620,11 @@ function ConsoleStripBoard({
 export function ConsoleStripsView({
   rig,
   lockedReadOnly,
+  liveConnected = false,
+  metersSubscribed = false,
+  metersByConsole,
+  onSubscribeMeters,
+  onUnsubscribeMeters,
   onTraceOnSchematic,
   onPatchHere,
 }: ConsoleStripsViewProps) {
@@ -530,11 +637,25 @@ export function ConsoleStripsView({
   const [onlyPhantom, setOnlyPhantom] = useState(false);
   const [showVacant, setShowVacant] = useState(true);
   const [layoutMode, setLayoutMode] = useState<'banks' | 'table'>('banks');
+  const [metersEnabled, setMetersEnabled] = useState<boolean>(true);
+
+  // Opt-in live meter streaming: subscribe only while connected and toggled on; always unsubscribe on unmount/disconnect
+  useEffect(() => {
+    if (!liveConnected || !metersEnabled) {
+      onUnsubscribeMeters?.();
+      return;
+    }
+    onSubscribeMeters?.();
+    return () => {
+      onUnsubscribeMeters?.();
+    };
+  }, [liveConnected, metersEnabled, onSubscribeMeters, onUnsubscribeMeters]);
 
   const activeConsole =
     consoles.find((c) => c.id === selectedConsoleId) ?? consoles[0];
 
   const visibleConsoles = sideBySide && consoles.length >= 2 ? consoles.slice(0, 2) : activeConsole ? [activeConsole] : [];
+  const showMeters = liveConnected && metersEnabled;
 
   return (
     <div className="min-h-full bg-[#f3f5f8] dark:bg-[#090d14] p-4 sm:p-6">
@@ -560,6 +681,22 @@ export function ConsoleStripsView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {liveConnected && (
+                <button
+                  type="button"
+                  onClick={() => setMetersEnabled((v) => !v)}
+                  title="Toggle real-time WING Channel 3 meter streaming"
+                  className={`inline-flex items-center gap-1.5 rounded-[2px] border px-2.5 py-1 font-mono text-xs font-semibold transition-colors cursor-pointer ${
+                    metersEnabled && metersSubscribed
+                      ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  <span>{metersEnabled ? 'Live Meters ON' : 'Live Meters OFF'}</span>
+                </button>
+              )}
+
               {/* Console Switcher */}
               {consoles.length > 1 && (
                 <div className="inline-flex rounded-[2px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 p-0.5">
@@ -718,6 +855,8 @@ export function ConsoleStripsView({
                 showVacant={showVacant}
                 layoutMode={layoutMode}
                 lockedReadOnly={lockedReadOnly}
+                showMeters={showMeters}
+                consoleMeters={metersByConsole?.[c.id]}
                 onTraceOnSchematic={onTraceOnSchematic}
                 onPatchHere={onPatchHere}
               />

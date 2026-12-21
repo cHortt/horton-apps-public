@@ -1,17 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
   WING_CH_AUDIO_ENGINE,
+  WING_CH_METERS,
+  WING_METER_FLOOR_DB,
+  WingMeterRequestDecoder,
+  WingMeterResponseDecoder,
   WingStreamDecoder,
   WingTransportDecoder,
   WingTransportEncoder,
+  buildDefaultMeterDescriptors,
   computeDeterministicNodeHash,
+  dbToWingMeterInt16,
   encodeDataRequest,
+  encodeMeterRequest,
+  encodeMeterResponse,
   encodeNodeDefResponse,
   encodeNodeHashToken,
   encodePathTokens,
   encodeValueToken,
   formatWingDiscoveryReply,
   parseWingDiscoveryReply,
+  wingMeterInt16ToDb,
 } from './wingCodec';
 
 describe('Behringer WING UDP 2222 discovery codec', () => {
@@ -161,5 +170,105 @@ describe('Behringer WING Channel 2 binary stream codec', () => {
       expect(defTok.def.type).toBe('linf');
       expect(defTok.def.unit).toBe(1);
     }
+  });
+});
+
+describe('Behringer WING Channel 3 (WING_CH_METERS, 0xdf 0xd3) metering codec', () => {
+  it('converts dBFS values to/from signed 8.8 fixed-point int16 accurately', () => {
+    expect(dbToWingMeterInt16(0)).toBe(0);
+    expect(wingMeterInt16ToDb(0)).toBe(0);
+
+    expect(dbToWingMeterInt16(-12.5)).toBe(-3200);
+    expect(wingMeterInt16ToDb(-3200)).toBe(-12.5);
+
+    expect(dbToWingMeterInt16(-Infinity)).toBe(-32768);
+    expect(wingMeterInt16ToDb(-32768)).toBe(WING_METER_FLOOR_DB);
+    expect(wingMeterInt16ToDb(dbToWingMeterInt16(-120))).toBe(WING_METER_FLOOR_DB);
+    expect(wingMeterInt16ToDb(dbToWingMeterInt16(12))).toBe(6);
+  });
+
+  it('round-trips meter requests and multi-stage responses over NRP Channel 3 (0xdf 0xd3) including 0xdf escape sequences', () => {
+    const tx = new WingTransportEncoder();
+    const rx = new WingTransportDecoder();
+
+    // Craft requestId containing 0xdf 0xd3 to stress NRP channel-switch escaping!
+    const trickyRequestId = 0xdf_d3_df_de;
+    const descriptors = [
+      { kind: 'ch' as const, index: 1 },
+      { kind: 'ch' as const, index: 11 },
+      { kind: 'aux' as const, index: 2 },
+      { kind: 'bus' as const, index: 5 },
+      { kind: 'main' as const, index: 1 },
+      { kind: 'mtx' as const, index: 1 },
+    ];
+
+    const reqPayload = encodeMeterRequest(trickyRequestId, descriptors);
+    const reqWire = tx.encode(WING_CH_METERS, reqPayload);
+    // Must start with NRP channel switch 0xdf 0xd3
+    expect(reqWire[0]).toBe(0xdf);
+    expect(reqWire[1]).toBe(0xd3);
+
+    const decodedReqBytes: number[] = [];
+    for (let i = 0; i < reqWire.length; i += 1) {
+      rx.decode(reqWire.subarray(i, i + 1), (chId, b) => {
+        expect(chId).toBe(WING_CH_METERS);
+        decodedReqBytes.push(b);
+      });
+    }
+
+    const reqDecoder = new WingMeterRequestDecoder();
+    const reqFrames = [];
+    for (let i = 0; i < decodedReqBytes.length; i += 2) {
+      reqFrames.push(...reqDecoder.push(Uint8Array.from(decodedReqBytes.slice(i, i + 2))));
+    }
+    expect(reqFrames).toHaveLength(1);
+    expect(reqFrames[0].requestId).toBe(trickyRequestId);
+    expect(reqFrames[0].descriptors).toEqual(descriptors);
+
+    // Response values intentionally include -32.18 dBFS (~0xdfd3) and -33.0 dBFS (0xdf00)
+    // to verify NRP 0xdf escaping inside binary int16be meter payloads
+    const rawTrickyDb = wingMeterInt16ToDb(-8237); // 0xdfd3 signed int16
+    const samples = [
+      { kind: 'ch' as const, index: 1, inputDb: -12.5, preFaderDb: -14.0, postFaderDb: -18.25 },
+      { kind: 'ch' as const, index: 11, inputDb: rawTrickyDb, preFaderDb: -33.0, postFaderDb: -90 },
+      { kind: 'aux' as const, index: 2, inputDb: -20.0, preFaderDb: -20.0, postFaderDb: -22.5 },
+      { kind: 'bus' as const, index: 5, inputDb: -15.5, preFaderDb: -15.5, postFaderDb: -16.0 },
+      { kind: 'main' as const, index: 1, inputDb: -8.25, preFaderDb: -8.25, postFaderDb: -8.25 },
+      { kind: 'mtx' as const, index: 1, inputDb: -11.0, preFaderDb: -11.0, postFaderDb: -90 },
+    ];
+
+    const txResp = new WingTransportEncoder();
+    const rxResp = new WingTransportDecoder();
+    const respWire = txResp.encode(
+      WING_CH_METERS,
+      encodeMeterResponse(trickyRequestId, samples),
+    );
+    expect(respWire[0]).toBe(0xdf);
+    expect(respWire[1]).toBe(0xd3);
+
+    const decodedRespBytes: number[] = [];
+    for (let i = 0; i < respWire.length; i += 1) {
+      rxResp.decode(respWire.subarray(i, i + 1), (chId, b) => {
+        expect(chId).toBe(WING_CH_METERS);
+        decodedRespBytes.push(b);
+      });
+    }
+
+    const respDecoder = new WingMeterResponseDecoder();
+    const respFrames = [];
+    for (let i = 0; i < decodedRespBytes.length; i += 5) {
+      respFrames.push(...respDecoder.push(Uint8Array.from(decodedRespBytes.slice(i, i + 5))));
+    }
+    expect(respFrames).toHaveLength(1);
+    expect(respFrames[0].requestId).toBe(trickyRequestId);
+    expect(respFrames[0].samples).toHaveLength(samples.length);
+    expect(respFrames[0].samples[0]).toEqual(samples[0]);
+    expect(respFrames[0].samples[1].inputDb).toBeCloseTo(rawTrickyDb, 1);
+    expect(respFrames[0].samples[1].preFaderDb).toBe(-33);
+    expect(respFrames[0].samples[1].postFaderDb).toBe(-90);
+    expect(respFrames[0].samples[3].preFaderDb).toBe(-15.5);
+    expect(respFrames[0].samples[3].postFaderDb).toBe(-16);
+
+    expect(buildDefaultMeterDescriptors()).toHaveLength(40 + 8 + 16 + 4 + 8);
   });
 });

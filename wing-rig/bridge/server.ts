@@ -9,12 +9,14 @@ import type {
   LiveBridgeHealth,
   LiveChangeEvent,
   LiveConsoleConnectionState,
+  LiveConsoleMeters,
   LiveConsoleStatus,
   LiveDriftConflict,
   LivePushConfirmations,
   LivePushConsolePlan,
   LivePushPreview,
   LiveRollbackRecord,
+  MeterEntityKind,
   WingDiscoveryInfo,
   WingPrimitiveValue,
 } from '../src/schema/live';
@@ -24,13 +26,17 @@ import { WING_DEFAULT_PORT } from './protocol/wingCodec';
 import { discoverWingConsoles } from './protocol/wingDiscovery';
 import { WingTcpClient, type WingParamChange } from './protocol/wingTcpClient';
 import { MinimalWsServer, type WsClient } from './protocol/wsServer';
+import { AgentAuthManager } from './security/agentAuth';
 import { PinAuthManager, createPinHash } from './security/pinAuth';
+import { AgentReadOnlyService } from './api/agentService';
+import { handleMcpStreamableHttpRequest } from './api/mcpHandler';
 import { BridgeStore } from './store/bridgeStore';
 import { MockWingServer } from './simulator/mockWingServer';
 
-export const BRIDGE_VERSION = '0.2.0-phase2';
+export const BRIDGE_VERSION = '0.3.0-phase1-mcp-meters';
 const MAX_RECENT_CHANGES = 60;
 const MAX_ROLLBACK_RECORDS = 20;
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB safety limit for /api/v1 & /mcp POST bodies
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -54,8 +60,12 @@ export interface WingBridgeServerOptions {
   readOnly?: boolean;
   /** Optional initial PIN (hashed in memory; never persisted in plaintext) */
   initialPin?: string;
+  /** Optional explicit bearer credential for /api/v1/* and /mcp (hashed in memory; never logged in live mode) */
+  agentToken?: string;
   /** Session auto-lock timeout in milliseconds (default 15 minutes) */
   autoLockMs?: number;
+  /** Throttled meter broadcast interval for subscribed WS clients in ms (default 100ms / 10 Hz) */
+  meterBroadcastIntervalMs?: number;
   initialBindings?: ConsoleBinding[];
   initialStaticTargets?: Array<{ host: string; port?: number }>;
   /** Optional simulated WING servers (attached in simulator mode / tests) */
@@ -87,16 +97,28 @@ function valuesDiffer(a: WingPrimitiveValue, b: WingPrimitiveValue): boolean {
   return true;
 }
 
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new Error('Request body exceeds 1 MB limit.');
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return undefined;
+  return JSON.parse(text) as unknown;
+}
+
 /**
- * Always-on LAN Bridge for WING Rig Visualizer (Phase 2: Read-Only Default + PIN-Armed Staged Push & Rollback).
- *
- * - Serves wing-rig static build (wing-rig/dist/) over HTTP so booth laptops, iPads,
- *   and phones connect on the same LAN origin with zero mixed-content TLS friction.
- * - Exposes /api/health and /ws WebSocket endpoint.
- * - Connects to bound Behringer WING consoles over Native TCP 2222.
- * - Enforces Read-Only by default for every browser session; live writes require
- *   bridge-verified PIN arming, pre-push drift/risk confirmation gates, and auto-capture
- *   exact pre-push values for 1-click Undo Live Push.
+ * Always-on LAN Bridge for WING Rig Visualizer:
+ * - Serves wing-rig static build (wing-rig/dist/) over HTTP on LAN
+ * - Connects to bound Behringer WING consoles over Native TCP 2222 (Ch 2 control + Ch 3 meters)
+ * - Exposes /ws WebSocket with opt-in throttled live meter streaming
+ * - Exposes bearer-token authenticated, strictly read-only /api/v1/* and Streamable HTTP /mcp
  */
 export class WingBridgeServer {
   private readonly host: string;
@@ -106,16 +128,21 @@ export class WingBridgeServer {
   private readonly readOnlyEnforced: boolean;
   private readonly skipBroadcastDiscovery: boolean;
   private readonly discoveryIntervalMs: number;
+  private readonly meterBroadcastIntervalMs: number;
   private readonly startedAtMs = Date.now();
 
   readonly store: BridgeStore;
   readonly pinAuth: PinAuthManager;
+  readonly agentAuth: AgentAuthManager;
+  readonly agentService: AgentReadOnlyService;
   private readonly wsServer: MinimalWsServer;
   private httpServer: http.Server | null = null;
   private actualPort = 0;
 
   private readonly simulatorsByNodeId = new Map<string, MockWingServer>();
   private readonly runtimes = new Map<string, ManagedConsoleRuntime>();
+  private readonly meterSubscribers = new Map<string, WsClient>();
+  private meterBroadcastTimer: ReturnType<typeof setInterval> | null = null;
   private discoveredBySerial = new Map<string, WingDiscoveryInfo>();
   private recentChanges: LiveChangeEvent[] = [];
   private rollbacks: StoredRollback[] = [];
@@ -132,6 +159,10 @@ export class WingBridgeServer {
     this.readOnlyEnforced = options.readOnly === true;
     this.skipBroadcastDiscovery = options.skipBroadcastDiscovery ?? this.mode === 'simulator';
     this.discoveryIntervalMs = options.discoveryIntervalMs ?? 30_000;
+    this.meterBroadcastIntervalMs = Math.max(
+      65,
+      Math.min(500, options.meterBroadcastIntervalMs ?? 100),
+    );
 
     this.store = new BridgeStore({
       dataDir: options.dataDir,
@@ -153,6 +184,33 @@ export class WingBridgeServer {
       },
     });
 
+    this.agentAuth = new AgentAuthManager({
+      mode: this.mode,
+      explicitCredential: options.agentToken,
+      persistedHash: this.store.getAgentTokenHash(),
+      onHashUpdated: (hash) => {
+        if (options.dataDir) {
+          this.store.setAgentTokenHash(hash);
+        }
+      },
+    });
+
+    this.agentService = new AgentReadOnlyService({
+      getBridgeVersion: () => BRIDGE_VERSION,
+      getMode: () => this.mode,
+      isReadOnlyEnforced: () => this.readOnlyEnforced,
+      getUptimeSec: () => Math.floor((Date.now() - this.startedAtMs) / 1000),
+      getConnectedWsClients: () => this.wsServer.clientCount,
+      getMeterStreamingStatus: () => ({
+        active: this.meterSubscribers.size > 0,
+        wsSubscribers: this.meterSubscribers.size,
+      }),
+      getRigDocument: () => this.store.getRig(),
+      getConsoleStatuses: () => Array.from(this.runtimes.values()).map((r) => ({ ...r.status })),
+      getConsoleAeData: (consoleNodeId) => this.runtimes.get(consoleNodeId)?.client?.getAeData(),
+      sampleConsoleMeters: (opts) => this.sampleConsoleMeters(opts),
+    });
+
     if (options.simulators) {
       for (const sim of options.simulators) {
         this.simulatorsByNodeId.set(sim.consoleNodeId, sim.server);
@@ -165,6 +223,7 @@ export class WingBridgeServer {
       onMessage: (client, text) => this.handleWsMessage(client, text),
       onClose: (client) => {
         this.pinAuth.removeClient(client.id);
+        this.removeMeterSubscriber(client.id);
         this.broadcastHealth();
       },
     });
@@ -182,6 +241,8 @@ export class WingBridgeServer {
       pinConfigured: this.pinAuth.isPinConfigured,
       uptimeSec: Math.floor((Date.now() - this.startedAtMs) / 1000),
       connectedClients: this.wsServer.clientCount,
+      meterSubscribers: this.meterSubscribers.size,
+      meterStreamingActive: this.meterSubscribers.size > 0,
       consoles: Array.from(this.runtimes.values()).map((r) => ({ ...r.status })),
       discoveredConsoles: Array.from(this.discoveredBySerial.values()),
       recentChanges: [...this.recentChanges],
@@ -189,8 +250,58 @@ export class WingBridgeServer {
     };
   }
 
+  /**
+   * Samples short-window peak & RMS dBFS meters from bound consoles on demand.
+   */
+  async sampleConsoleMeters(options?: {
+    consoleId?: string;
+    windowMs?: number;
+    filter?: (kind: MeterEntityKind, index: number) => boolean;
+  }): Promise<LiveConsoleMeters[]> {
+    const windowMs = Math.max(50, Math.min(2000, options?.windowMs ?? 350));
+    const targets = Array.from(this.runtimes.values()).filter(
+      (rt) => !options?.consoleId || rt.binding.consoleNodeId === options.consoleId,
+    );
+
+    const results = await Promise.all(
+      targets.map(async (rt): Promise<LiveConsoleMeters> => {
+        if (!rt.client || !rt.client.isConnected) {
+          return {
+            consoleNodeId: rt.binding.consoleNodeId,
+            timestamp: new Date().toISOString(),
+            windowMs,
+            sampleCount: 0,
+            readings: [],
+          };
+        }
+        const snap = await rt.client.sampleMeters({ windowMs, filter: options?.filter });
+        return {
+          consoleNodeId: rt.binding.consoleNodeId,
+          timestamp: snap.timestamp,
+          windowMs: snap.windowMs,
+          sampleCount: snap.sampleCount,
+          readings: snap.readings,
+        };
+      }),
+    );
+
+    return results;
+  }
+
   async start(): Promise<{ host: string; port: number }> {
-    const server = http.createServer((req, res) => this.handleHttpRequest(req, res));
+    const server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(
+            JSON.stringify({
+              error: 'Internal Server Error',
+              message: err instanceof Error ? err.message : 'Unexpected bridge error.',
+            }),
+          );
+        }
+      });
+    });
     this.wsServer.attach(server);
 
     await new Promise<void>((resolve, reject) => {
@@ -223,6 +334,11 @@ export class WingBridgeServer {
       clearInterval(this.discoveryTimer);
       this.discoveryTimer = null;
     }
+    if (this.meterBroadcastTimer) {
+      clearInterval(this.meterBroadcastTimer);
+      this.meterBroadcastTimer = null;
+    }
+    this.meterSubscribers.clear();
 
     for (const rt of this.runtimes.values()) {
       rt.client?.stop();
@@ -686,8 +802,82 @@ export class WingBridgeServer {
         }
       });
 
+      if (this.meterSubscribers.size > 0) {
+        client.setMeterStreaming(true, this.meterBroadcastIntervalMs);
+      }
       client.start();
     }
+  }
+
+  private addMeterSubscriber(client: WsClient, requestedIntervalMs?: number): void {
+    const wasEmpty = this.meterSubscribers.size === 0;
+    this.meterSubscribers.set(client.id, client);
+
+    const intervalMs =
+      typeof requestedIntervalMs === 'number' && Number.isFinite(requestedIntervalMs)
+        ? Math.max(65, Math.min(500, Math.round(requestedIntervalMs)))
+        : this.meterBroadcastIntervalMs;
+
+    if (wasEmpty) {
+      for (const rt of this.runtimes.values()) {
+        rt.client?.setMeterStreaming(true, intervalMs);
+      }
+      this.startMeterBroadcastLoop();
+      this.broadcastHealth();
+    }
+  }
+
+  private removeMeterSubscriber(clientId: string): void {
+    if (!this.meterSubscribers.delete(clientId)) return;
+    if (this.meterSubscribers.size === 0) {
+      if (this.meterBroadcastTimer) {
+        clearInterval(this.meterBroadcastTimer);
+        this.meterBroadcastTimer = null;
+      }
+      for (const rt of this.runtimes.values()) {
+        rt.client?.setMeterStreaming(false);
+      }
+      this.broadcastHealth();
+    }
+  }
+
+  private startMeterBroadcastLoop(): void {
+    if (this.meterBroadcastTimer) {
+      clearInterval(this.meterBroadcastTimer);
+      this.meterBroadcastTimer = null;
+    }
+    this.meterBroadcastTimer = setInterval(() => {
+      if (this.meterSubscribers.size === 0) return;
+
+      const consoles: LiveConsoleMeters[] = [];
+      for (const rt of this.runtimes.values()) {
+        if (!rt.client || !rt.client.isConnected) continue;
+        const snap = rt.client.getMeterSnapshot({ windowMs: 250 });
+        if (snap.readings.length === 0) continue;
+        consoles.push({
+          consoleNodeId: rt.binding.consoleNodeId,
+          timestamp: snap.timestamp,
+          windowMs: snap.windowMs,
+          sampleCount: snap.sampleCount,
+          readings: snap.readings,
+        });
+      }
+
+      if (consoles.length === 0) return;
+      const payload = JSON.stringify({
+        type: 'meters',
+        consoles,
+      } satisfies BridgeServerMessage);
+
+      for (const [id, client] of Array.from(this.meterSubscribers.entries())) {
+        if (!client.isOpen()) {
+          this.removeMeterSubscriber(id);
+          continue;
+        }
+        client.sendText(payload);
+      }
+    }, this.meterBroadcastIntervalMs);
+    this.meterBroadcastTimer.unref?.();
   }
 
   private handleWsConnect(client: WsClient): void {
@@ -729,6 +919,16 @@ export class WingBridgeServer {
             rt.client?.requestFullSync();
           }
         }
+        break;
+      }
+
+      case 'subscribe_meters': {
+        this.addMeterSubscriber(client, msg.intervalMs);
+        break;
+      }
+
+      case 'unsubscribe_meters': {
+        this.removeMeterSubscriber(client.id);
         break;
       }
 
@@ -896,20 +1096,75 @@ export class WingBridgeServer {
     } satisfies BridgeServerMessage);
   }
 
-  private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+  private sendJsonResponse(res: http.ServerResponse, status: number, payload: unknown): void {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(payload, null, 2));
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const method = (req.method ?? 'GET').toUpperCase();
 
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id',
+    );
+    if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
 
-    if (reqUrl.pathname === '/api/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(this.getHealth(), null, 2));
+    // Public non-sensitive liveness check (no secrets, no full rig dump)
+    if (reqUrl.pathname === '/api/health' && method === 'GET') {
+      this.sendJsonResponse(res, 200, this.getHealth());
+      return;
+    }
+
+    // Authenticated strictly read-only REST API (/api/v1/*) and Streamable HTTP MCP (/mcp)
+    const isAgentApi = reqUrl.pathname.startsWith('/api/v1/');
+    const isMcp = reqUrl.pathname === '/mcp';
+
+    if (isAgentApi || isMcp) {
+      const auth = this.agentAuth.authenticateRequest(req);
+      if (!auth.ok) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="wing-bridge"');
+        this.sendJsonResponse(res, 401, {
+          error: 'Unauthorized',
+          message: auth.error,
+        });
+        return;
+      }
+
+      if (isMcp) {
+        let parsedBody: unknown;
+        if (method === 'POST') {
+          try {
+            parsedBody = await readJsonBody(req);
+          } catch (err) {
+            this.sendJsonResponse(res, 400, {
+              error: 'Bad Request',
+              message: err instanceof Error ? err.message : 'Invalid JSON request body.',
+            });
+            return;
+          }
+        }
+        await handleMcpStreamableHttpRequest(
+          req,
+          res,
+          parsedBody,
+          this.agentService,
+          BRIDGE_VERSION,
+        );
+        return;
+      }
+
+      await this.handleAgentV1Route(req, res, reqUrl, method);
       return;
     }
 
@@ -919,6 +1174,8 @@ export class WingBridgeServer {
         `WING Rig LAN Bridge (${BRIDGE_VERSION}) running.\n` +
           `WebSocket: ws://<host>:${this.actualPort}/ws\n` +
           `Health: http://<host>:${this.actualPort}/api/health\n` +
+          `Agent REST API (Bearer auth, read-only): http://<host>:${this.actualPort}/api/v1/health\n` +
+          `MCP Streamable HTTP (Bearer auth, read-only): http://<host>:${this.actualPort}/mcp\n` +
           `Build wing-rig ("npm run build") to serve the web UI directly from this bridge.\n`,
       );
       return;
@@ -949,9 +1206,104 @@ export class WingBridgeServer {
     res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
     fs.createReadStream(filePath).pipe(res);
   }
+
+  private async handleAgentV1Route(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    reqUrl: URL,
+    method: string,
+  ): Promise<void> {
+    if (reqUrl.pathname === '/api/v1/health') {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use GET.' });
+        return;
+      }
+      this.sendJsonResponse(res, 200, this.agentService.getV1Health());
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/rig') {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use GET.' });
+        return;
+      }
+      const compactParam = reqUrl.searchParams.get('compact');
+      const compact = compactParam === '1' || compactParam === 'true';
+      this.sendJsonResponse(res, 200, this.agentService.getRig({ compact }));
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/meters') {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use GET.' });
+        return;
+      }
+      const consoleId = reqUrl.searchParams.get('consoleId') ?? undefined;
+      const channels = reqUrl.searchParams.get('channels') ?? undefined;
+      const rawWin = reqUrl.searchParams.get('windowMs');
+      const windowMs = rawWin ? Number.parseInt(rawWin, 10) : undefined;
+      const meters = await this.agentService.getMeters({ consoleId, channels, windowMs });
+      this.sendJsonResponse(res, 200, meters);
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/diagnose') {
+      if (method !== 'GET' && method !== 'POST') {
+        this.sendJsonResponse(res, 405, {
+          error: 'Method Not Allowed',
+          message: 'Use GET or POST for read-only signal-flow diagnostics.',
+        });
+        return;
+      }
+
+      let query = reqUrl.searchParams.get('query') ?? '';
+      let consoleId = reqUrl.searchParams.get('consoleId') ?? undefined;
+      let windowMs: number | undefined;
+      const rawWin = reqUrl.searchParams.get('windowMs');
+      if (rawWin) windowMs = Number.parseInt(rawWin, 10);
+
+      if (method === 'POST') {
+        try {
+          const body = (await readJsonBody(req)) as Record<string, unknown> | undefined;
+          if (body && typeof body === 'object') {
+            if (typeof body.query === 'string') query = body.query;
+            if (typeof body.consoleId === 'string') consoleId = body.consoleId;
+            if (typeof body.windowMs === 'number') windowMs = body.windowMs;
+          }
+        } catch (err) {
+          this.sendJsonResponse(res, 400, {
+            error: 'Bad Request',
+            message: err instanceof Error ? err.message : 'Invalid JSON body.',
+          });
+          return;
+        }
+      }
+
+      if (!query.trim()) {
+        this.sendJsonResponse(res, 400, {
+          error: 'Bad Request',
+          message: 'A non-empty "query" parameter is required (e.g. "keys", "ch 12", "lead vox").',
+        });
+        return;
+      }
+
+      const report = await this.agentService.diagnose({
+        query: query.trim(),
+        consoleId,
+        windowMs,
+      });
+      this.sendJsonResponse(res, 200, report);
+      return;
+    }
+
+    this.sendJsonResponse(res, 404, {
+      error: 'Not Found',
+      message: `Unknown /api/v1 endpoint: ${reqUrl.pathname}`,
+    });
+  }
 }
 
-function buildSimulatedFohSnapJson(): string {
+export function buildSimulatedFohSnapJson(): string {
   return JSON.stringify({
     type: 'snapshot.11',
     creator: 'WING Live Simulator',
@@ -964,6 +1316,10 @@ function buildSimulatedFohSnapJson(): string {
           C: {
             '1': { name: 'Kick', mode: 'M', g: 0, vph: false, col: 9 },
             '2': { name: 'Snare', mode: 'M', g: 0, vph: false, col: 9 },
+            '15': { name: 'Piano', mode: 'ST', g: 0, vph: false, col: 5 },
+            '16': { name: 'Piano', mode: 'ST', g: 0, vph: false, col: 5 },
+            '17': { name: 'Synth', mode: 'ST', g: 0, vph: false, col: 6 },
+            '18': { name: 'Synth', mode: 'ST', g: 0, vph: false, col: 6 },
             '25': { name: 'Lead Vox', mode: 'M', g: 0, vph: false, col: 2 },
             '26': { name: 'Pastor HH', mode: 'M', g: 0, vph: false, col: 4 },
           },
@@ -982,6 +1338,8 @@ function buildSimulatedFohSnapJson(): string {
         '1': {
           name: 'Kick',
           clink: true,
+          mute: false,
+          fdr: 0,
           col: 9,
           in: { conn: { grp: 'C', in: 1, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
@@ -989,27 +1347,49 @@ function buildSimulatedFohSnapJson(): string {
         '2': {
           name: 'Snare',
           clink: true,
+          mute: false,
+          fdr: -3,
           col: 9,
           in: { conn: { grp: 'C', in: 2, altgrp: 'OFF', altin: 1 } },
+          main: { '1': { on: true, lvl: 0 } },
+        },
+        '11': {
+          name: 'Piano',
+          clink: true,
+          mute: false,
+          fdr: -4,
+          col: 5,
+          in: { conn: { grp: 'C', in: 15, altgrp: 'OFF', altin: 1 } },
+          main: { '1': { on: true, lvl: 0 } },
+        },
+        '12': {
+          name: 'Synth',
+          clink: true,
+          mute: false,
+          fdr: -6,
+          col: 6,
+          in: { conn: { grp: 'C', in: 17, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
         },
         '17': {
           name: 'Lead Vox',
           clink: true,
+          mute: false,
+          fdr: 0,
           col: 2,
           in: { conn: { grp: 'C', in: 25, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
         },
       },
       bus: {
-        '1': { name: 'Drum Bus', busmono: false, mute: false, col: 9 },
-        '2': { name: 'Vocal Bus', busmono: false, mute: false, col: 2 },
+        '1': { name: 'Drum Bus', busmono: false, mute: false, fdr: 0, col: 9 },
+        '2': { name: 'Vocal Bus', busmono: false, mute: false, fdr: 0, col: 2 },
       },
       main: {
-        '1': { name: 'Main PA L/R', busmono: false, mute: false, col: 5 },
+        '1': { name: 'Main PA L/R', busmono: false, mute: false, fdr: 0, col: 5 },
       },
       mtx: {
-        '1': { name: 'Stage Fill', busmono: true, mute: false, col: 8 },
+        '1': { name: 'Stage Fill', busmono: true, mute: false, fdr: 0, col: 8 },
       },
     },
   });
@@ -1028,6 +1408,8 @@ async function runCli(): Promise<void> {
   const host = getArg('--host') ?? process.env.WING_BRIDGE_HOST ?? '0.0.0.0';
   const autoLockMin = Number.parseInt(getArg('--auto-lock-min') ?? '15', 10);
   const explicitPin = getArg('--pin') ?? process.env.WING_BRIDGE_PIN;
+  const explicitAgentCredential =
+    getArg('--agent-token') ?? process.env.WING_BRIDGE_AGENT_TOKEN;
   const simPin = simMode && !explicitPin && !readOnlyFlag ? '1234' : undefined;
 
   const __filename = fileURLToPath(import.meta.url);
@@ -1108,19 +1490,32 @@ async function runCli(): Promise<void> {
     mode: simMode ? 'simulator' : 'live',
     readOnly: readOnlyFlag,
     initialPin: explicitPin ?? simPin,
+    agentToken: explicitAgentCredential,
     autoLockMs: Math.max(1, autoLockMin) * 60 * 1000,
     simulators,
     initialBindings: simMode ? initialBindings : undefined,
   });
 
   const started = await bridge.start();
+  const displayHost = started.host === '0.0.0.0' ? 'localhost' : started.host;
   console.log(
-    `[wing-bridge] Listening on http://${started.host === '0.0.0.0' ? 'localhost' : started.host}:${started.port} (mode=${simMode ? 'simulator' : 'live'}, readOnlyEnforced=${readOnlyFlag})`,
+    `[wing-bridge] Listening on http://${displayHost}:${started.port} (mode=${simMode ? 'simulator' : 'live'}, readOnlyEnforced=${readOnlyFlag})`,
   );
-  console.log(`[wing-bridge] WebSocket endpoint: ws://localhost:${started.port}/ws`);
-  console.log(`[wing-bridge] Health endpoint:    http://localhost:${started.port}/api/health`);
+  console.log(`[wing-bridge] WebSocket endpoint: ws://${displayHost}:${started.port}/ws`);
+  console.log(`[wing-bridge] Health endpoint:    http://${displayHost}:${started.port}/api/health`);
+  console.log(
+    `[wing-bridge] Read-only REST API: http://${displayHost}:${started.port}/api/v1/{health,rig,meters,diagnose}`,
+  );
+  console.log(
+    `[wing-bridge] Read-only MCP HTTP: http://${displayHost}:${started.port}/mcp (auth=${bridge.agentAuth.source})`,
+  );
   if (simPin) {
     console.log(`[wing-bridge] Simulator arm PIN:  ${simPin} (offline simulator only)`);
+  }
+  if (simMode && bridge.agentAuth.simulatorDevCredential) {
+    console.log(
+      `[wing-bridge] Simulator Bearer:   ${bridge.agentAuth.simulatorDevCredential} (offline simulator only — never active in live mode)`,
+    );
   }
 
   const shutdown = async () => {

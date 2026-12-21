@@ -6,6 +6,8 @@ import type {
   LiveArmSessionStatus,
   LiveBridgeHealth,
   LiveChangeEvent,
+  LiveConsoleMeters,
+  LiveMeterReading,
   LivePushConfirmations,
   LivePushPreview,
   LiveRollbackRecord,
@@ -18,11 +20,53 @@ export const STORAGE_KEY_BRIDGE_URL = 'wing-rig:bridge-url:v1';
 
 export type LiveConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
+export type ConsoleMetersMap = Record<string, Record<string, LiveMeterReading>>;
+
 const DEFAULT_SESSION: LiveArmSessionStatus = {
   armed: false,
   pinConfigured: false,
   readOnlyEnforced: false,
 };
+
+/**
+ * Maps a dBFS meter reading (-60..0 dBFS) onto a 0..100 bar percentage for UI rendering.
+ */
+export function meterDbToPercent(db: number): number {
+  if (!Number.isFinite(db) || db <= -60) return 0;
+  if (db >= 0) return 100;
+  // Slightly expanded upper range so -24..-6 dBFS reads clearly like hardware LED ladders
+  const normalized = (db + 60) / 60;
+  return Math.round(Math.pow(normalized, 1.35) * 1000) / 10;
+}
+
+/**
+ * Formats a dBFS reading cleanly for compact monospace strip readouts.
+ */
+export function formatMeterDb(db: number): string {
+  if (!Number.isFinite(db) || db <= -60) return '-∞';
+  if (db >= -0.05) return '0.0';
+  return `${db.toFixed(db > -10 ? 1 : 0)}`;
+}
+
+/**
+ * Merges incoming console meter frames into a fast O(1) lookup map keyed by
+ * `consoleNodeId -> "${kind}:${index}"`.
+ */
+export function applyIncomingMeterFrame(
+  prev: ConsoleMetersMap,
+  consoles: LiveConsoleMeters[],
+): ConsoleMetersMap {
+  if (consoles.length === 0) return prev;
+  const next: ConsoleMetersMap = { ...prev };
+  for (const cm of consoles) {
+    const byKey: Record<string, LiveMeterReading> = {};
+    for (const r of cm.readings) {
+      byKey[`${r.kind}:${r.index}`] = r;
+    }
+    next[cm.consoleNodeId] = byKey;
+  }
+  return next;
+}
 
 /**
  * Returns true only for loopback or private LAN hostnames where wing-bridge
@@ -122,11 +166,15 @@ export interface LiveBridgeController {
   session: LiveArmSessionStatus;
   armMessage: string | null;
   recentChanges: LiveChangeEvent[];
+  metersByConsole: ConsoleMetersMap;
+  metersSubscribed: boolean;
   lastError: string | null;
   connect: (urlOverride?: string) => void;
   disconnect: () => void;
   discover: () => void;
   syncNow: (consoleNodeId?: string) => void;
+  subscribeMeters: (intervalMs?: number) => void;
+  unsubscribeMeters: () => void;
   bindConsole: (binding: ConsoleBinding) => void;
   unbindConsole: (consoleNodeId: string) => void;
   publishLayer2Rig: (rig: RigDocument) => void;
@@ -158,11 +206,15 @@ export function useLiveBridge({
   const [session, setSession] = useState<LiveArmSessionStatus>(DEFAULT_SESSION);
   const [armMessage, setArmMessage] = useState<string | null>(null);
   const [recentChanges, setRecentChanges] = useState<LiveChangeEvent[]>([]);
+  const [metersByConsole, setMetersByConsole] = useState<ConsoleMetersMap>({});
+  const [metersSubscribed, setMetersSubscribed] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shouldReconnectRef = useRef(false);
+  const wantMetersRef = useRef(false);
+  const meterIntervalRef = useRef<number | undefined>(undefined);
   const activeUrlRef = useRef(bridgeUrl);
   const onReceiveRigRef = useRef(onReceiveRig);
   const reqSeqRef = useRef(1);
@@ -199,9 +251,13 @@ export function useLiveBridge({
 
   const disconnect = useCallback(() => {
     shouldReconnectRef.current = false;
+    wantMetersRef.current = false;
     clearReconnectTimer();
     if (wsRef.current) {
       try {
+        if (wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'unsubscribe_meters' } satisfies BridgeClientMessage));
+        }
         wsRef.current.close(1000, 'User disconnected');
       } catch {
         // Ignore close errors
@@ -212,6 +268,8 @@ export function useLiveBridge({
     setHealth(null);
     setSession(DEFAULT_SESSION);
     setArmMessage(null);
+    setMetersByConsole({});
+    setMetersSubscribed(false);
     setLastError(null);
   }, []);
 
@@ -250,6 +308,19 @@ export function useLiveBridge({
     ws.onopen = () => {
       setConnectionState('connected');
       setLastError(null);
+      if (wantMetersRef.current) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe_meters',
+              intervalMs: meterIntervalRef.current,
+            } satisfies BridgeClientMessage),
+          );
+          setMetersSubscribed(true);
+        } catch {
+          // Ignore send errors
+        }
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -283,6 +354,9 @@ export function useLiveBridge({
           break;
         case 'live_change':
           setRecentChanges((prev) => [msg.event, ...prev].slice(0, 60));
+          break;
+        case 'meters':
+          setMetersByConsole((prev) => applyIncomingMeterFrame(prev, msg.consoles));
           break;
         case 'arm_status':
           setSession(msg.session);
@@ -338,6 +412,8 @@ export function useLiveBridge({
     ws.onclose = () => {
       wsRef.current = null;
       setSession(DEFAULT_SESSION);
+      setMetersByConsole({});
+      setMetersSubscribed(false);
       if (shouldReconnectRef.current) {
         setConnectionState('reconnecting');
         reconnectTimerRef.current = setTimeout(() => {
@@ -399,6 +475,26 @@ export function useLiveBridge({
     },
     [sendMessage],
   );
+
+  const subscribeMeters = useCallback(
+    (intervalMs?: number) => {
+      wantMetersRef.current = true;
+      meterIntervalRef.current = intervalMs;
+      const sent = sendMessage({ type: 'subscribe_meters', intervalMs });
+      if (sent) {
+        setMetersSubscribed(true);
+      }
+    },
+    [sendMessage],
+  );
+
+  const unsubscribeMeters = useCallback(() => {
+    wantMetersRef.current = false;
+    meterIntervalRef.current = undefined;
+    sendMessage({ type: 'unsubscribe_meters' });
+    setMetersSubscribed(false);
+    setMetersByConsole({});
+  }, [sendMessage]);
 
   const bindConsole = useCallback(
     (binding: ConsoleBinding) => {
@@ -562,11 +658,15 @@ export function useLiveBridge({
     session,
     armMessage,
     recentChanges,
+    metersByConsole,
+    metersSubscribed,
     lastError,
     connect,
     disconnect,
     discover,
     syncNow,
+    subscribeMeters,
+    unsubscribeMeters,
     bindConsole,
     unbindConsole,
     publishLayer2Rig,

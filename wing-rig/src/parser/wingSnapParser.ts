@@ -32,15 +32,41 @@ interface RawWingOutputSlot {
 interface RawWingChannelStrip {
   name?: string;
   clink?: boolean;
+  mute?: boolean;
+  fdr?: number;
   col?: number;
   tags?: string;
   in?: {
+    set?: {
+      trim?: number;
+      inv?: boolean;
+    };
     conn?: {
       grp?: string;
       in?: number;
       altgrp?: string;
       altin?: number;
     };
+  };
+  flt?: {
+    lc?: boolean;
+    lcf?: number;
+  };
+  gate?: {
+    on?: boolean;
+    mdl?: string;
+  };
+  dyn?: {
+    on?: boolean;
+    mdl?: string;
+  };
+  preins?: {
+    on?: boolean;
+    ins?: string;
+  };
+  postins?: {
+    on?: boolean;
+    ins?: string;
   };
   send?: Record<
     string,
@@ -63,6 +89,7 @@ interface RawWingBus {
   name?: string;
   busmono?: boolean;
   mute?: boolean;
+  fdr?: number;
   col?: number;
   tags?: string;
 }
@@ -259,6 +286,7 @@ export function parseWingSnap(
       rawName: (b.name ?? '').trim(),
       mono: Boolean(b.busmono),
       muted: Boolean(b.mute),
+      faderDb: typeof b.fdr === 'number' ? Math.round(b.fdr * 10) / 10 : undefined,
       colorIndex: b.col,
       tags: (b.tags ?? '').trim() || undefined,
       outputs: [],
@@ -274,6 +302,7 @@ export function parseWingSnap(
       rawName: (m.name ?? '').trim(),
       mono: false,
       muted: Boolean(m.mute),
+      faderDb: typeof m.fdr === 'number' ? Math.round(m.fdr * 10) / 10 : undefined,
       colorIndex: m.col,
       tags: (m.tags ?? '').trim() || undefined,
       outputs: [],
@@ -289,6 +318,7 @@ export function parseWingSnap(
       rawName: (m.name ?? '').trim(),
       mono: false,
       muted: Boolean(m.mute),
+      faderDb: typeof m.fdr === 'number' ? Math.round(m.fdr * 10) / 10 : undefined,
       colorIndex: m.col,
       tags: (m.tags ?? '').trim() || undefined,
       outputs: [],
@@ -372,6 +402,11 @@ export function parseWingSnap(
         }
       }
 
+      const preInsName =
+        ch.preins?.on && ch.preins.ins && ch.preins.ins !== 'NONE' ? ch.preins.ins : undefined;
+      const postInsName =
+        ch.postins?.on && ch.postins.ins && ch.postins.ins !== 'NONE' ? ch.postins.ins : undefined;
+
       const strip: ConsoleChannelStrip = {
         id: `${consoleNodeId}:strip:${kind}:${idx}`,
         kind,
@@ -379,6 +414,19 @@ export function parseWingSnap(
         rawName,
         resolvedName,
         clink,
+        muted: typeof ch.mute === 'boolean' ? ch.mute : undefined,
+        faderDb: typeof ch.fdr === 'number' ? Math.round(ch.fdr * 10) / 10 : undefined,
+        trimDb:
+          typeof ch.in?.set?.trim === 'number' ? Math.round(ch.in.set.trim * 10) / 10 : undefined,
+        hpfOn: typeof ch.flt?.lc === 'boolean' ? ch.flt.lc : undefined,
+        hpfFreqHz:
+          typeof ch.flt?.lcf === 'number' ? Math.round(ch.flt.lcf * 10) / 10 : undefined,
+        gateOn: typeof ch.gate?.on === 'boolean' ? ch.gate.on : undefined,
+        gateModel: ch.gate?.on && ch.gate.mdl ? ch.gate.mdl : undefined,
+        compOn: typeof ch.dyn?.on === 'boolean' ? ch.dyn.on : undefined,
+        compModel: ch.dyn?.on && ch.dyn.mdl ? ch.dyn.mdl : undefined,
+        preInsert: preInsName,
+        postInsert: postInsName,
         colorIndex: ch.col,
         tags: (ch.tags ?? '').trim() || undefined,
         sourceGroup: srcGrp,

@@ -320,6 +320,11 @@ export function App() {
           <ConsoleStripsView
             rig={store.rig}
             lockedReadOnly={store.lockedReadOnly}
+            liveConnected={live.connectionState === 'connected'}
+            metersSubscribed={live.metersSubscribed}
+            metersByConsole={live.metersByConsole}
+            onSubscribeMeters={live.subscribeMeters}
+            onUnsubscribeMeters={live.unsubscribeMeters}
             onTraceOnSchematic={handleTraceOnSchematic}
             onPatchHere={store.lockedReadOnly ? undefined : store.openPatchHere}
           />
