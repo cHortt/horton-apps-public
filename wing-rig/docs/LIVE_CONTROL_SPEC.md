@@ -1,6 +1,6 @@
 # WING Rig Visualizer — Live Console Control & LAN Bridge Architecture
 
-> **Status:** Design finalized · **Phase 1 & Phase 2 implemented** (Read-Only Live Sync + PIN-Armed Staged Push & Rollback)
+> **Status:** Design finalized · **Phase 1 & Phase 2 implemented** (Read-Only Live Sync, Ch 3 Metering, Kill-Switch Safety Modes, Persistent Audit/Undo, Tiered Live Writes & PIN-Armed Patch Studio Push)
 > **Protocol:** Behringer WING Native Binary Protocol (`TCP 2222` + `UDP 2222` discovery)
 > **Deployment:** Always-on LAN bridge (`wing-rig/bridge/`) serving `wing-rig` on local Wi-Fi/Ethernet, while GitHub Pages remains 100% static and offline-capable.
 
@@ -12,9 +12,9 @@ WING Rig Visualizer extends from an offline `.snap` documentation and patching t
 
 | Phase | Scope | Console Writes? | Key Capabilities |
 |---|---|---|---|
-| **Phase 1** *(Complete)* | **Live Read-Only Mirror, Shared Booth Rig, Ch 3 Metering & Agent API/MCP** | **Disabled (Read-Only Default)** | LAN bridge (`wing-rig/bridge/`) discovers WING consoles via UDP `2222`, connects via Native TCP `2222`, syncs Layer 1 routing/labels/gains/`+48V`/mutes/faders/strips/buses/DCAs live into `RigDocument`, streams opt-in Channel 3 (`0xdf 0xd3`) peak+RMS meters to `ConsoleStripsView`, persists shared Layer 2 annotations on disk, and exposes bearer-authenticated read-only `/api/v1/*` REST & Streamable HTTP `/mcp` diagnostic tools. |
-| **Phase 2** *(Complete)* | **Staged "Push to Console" from Patch Studio** | **PIN-Armed & Diff-Gated** | Compile Patch Studio's existing `SnapPatchOp[]` queue directly into Native TCP `2222` writes per target console (`stage-wing`, `foh-wing`), with bridge-enforced PIN unlock + auto-lock timeout, pre-push drift/conflict checks, explicit confirmation gates for `+48V` / output routing / headamp ownership, and automatic pre-push rollback snapshots. |
-| **Phase 3** *(Future)* | **Selective Live Mixing Controls** | **PIN-Armed** | Opt-in live mutes, preamp gain, and bus send level controls from booth UI with strict PIN-armed safety guardrails. |
+| **Phase 1** *(Complete)* | **Live Read-Only Mirror, Shared Booth Rig, Ch 3 Metering & Agent API/MCP** | **Disabled (Read-Only Default)** | LAN bridge (`wing-rig/bridge/`) discovers WING consoles via UDP `2222`, connects via Native TCP `2222`, syncs Layer 1 routing/labels/gains/`+48V`/mutes/faders/strips/buses/DCAs live into `RigDocument`, streams opt-in Channel 3 (`0xdf 0xd3`) peak+RMS meters to `ConsoleStripsView`, persists shared Layer 2 annotations on disk, and exposes bearer-authenticated `/api/v1/*` REST & Streamable HTTP `/mcp` diagnostic tools. |
+| **Phase 2** *(Complete)* | **Safety Modes (Kill Switch), Tiered Live Writes, Persistent Audit/Undo & Staged Push** | **Opt-In (`rehearsal` Mode Only) + PIN-Armed / `confirmToken`-Gated** | Three-state bridge safety modes (`read-only` default, `rehearsal`, `service-lock`, plus `--read-only` hard lock), persistent append-only `audit.jsonl` with 1-click Undo across restarts, Tier 1 bounded live mix controls (mute, `±6 dB` fader, bus sends, gate/dyn/insert bypass), Tier 2 staged preview + single-use 5-min `confirmToken` (`+48V`, preamp gain, large jumps, main/mtx/dca mutes, non-headamp-owner guard, and linked dual-console routing), Booth UI TopBar mode/kill-switch pill, and Activity Feed & Undo drawer. |
+| **Phase 3** *(Future)* | **Expanded Booth UI Mixing Controls** | **PIN-Armed (`rehearsal`)** | Optional direct booth UI fader/send strips with strict PIN-armed safety guardrails. |
 
 ---
 
@@ -139,15 +139,42 @@ Because `cHortt/horton-apps-public` is a public repository:
   2. Persisted salted hash loaded from `bridge/.local/bridge-config.json`.
   3. `--sim` simulator mode **only**: falls back to a deterministic offline dev credential printed in the simulator startup banner (**never** active in live mode; live mode fails closed with `401` if unconfigured).
 
-### 9.3 Strictly Read-Only REST & Streamable HTTP MCP Endpoints
-Both `/api/v1/*` and `/mcp` share the exact same `AgentReadOnlyService` (`bridge/api/agentService.ts`) and cross-console signal-flow diagnostic engine (`bridge/api/diagnostics.ts`) with **zero console write paths**:
-- `GET /api/v1/health` — authenticated bridge status, mode, bound console summary, and meter streaming state.
-- `GET /api/v1/rig` (and MCP `get_rig`) — Layer 1 + Layer 2 `RigDocument` plus `LiveConsoleStatus[]` (supports `?compact=1` / `compact: true`).
+### 9.3 Tier 0 Read-Only & Phase 2 Tiered Live Control REST & MCP Endpoints
+Both `/api/v1/*` and `/mcp` share the same `AgentReadOnlyService` (`bridge/api/agentService.ts`), modular signal-flow diagnostic engine (`bridge/api/diagnostics/*`), and `BridgeWriteService` (`bridge/api/writeService.ts`).
+
+#### Tier 0 — Read-Only Inspection, Metering & Diagnostics
+- `GET /api/v1/health` — authenticated bridge status, `controlMode`, `readOnlyEnforced`, bound console summary, and meter streaming state.
+- `GET /api/v1/rig` (and MCP `get_rig`) — Layer 1 + Layer 2 `RigDocument`, `LiveConsoleStatus[]`, and active `controlMode` (supports `?compact=1` / `compact: true`).
 - `GET /api/v1/meters` (and MCP `get_meters`) — short-window peak + RMS dBFS readings with optional `consoleId`, `channels`, and `windowMs`.
-- `GET` / `POST /api/v1/diagnose` (and MCP `diagnose_signal_flow`) — resolves natural-language or channel queries (`"keys"`, `"ch 12"`, `"lead vox"`, `"stage-wing ch 11"`) across both `stage-wing` and `foh-wing`, inspects headamp/preamp, AES50 split transport, strip settings/DCA/mute-groups/sends, and live input/pre/post/bus meters, and returns ranked candidate root causes (`channel_muted`, `fader_at_infinity`, `no_input_signal`, `unrouted_source`, `bus_send_off`, `bus_muted`, `console_disconnected`, `signal_healthy`, etc.).
+- `GET` / `POST /api/v1/diagnose` (and MCP `diagnose_signal_flow`) — traces natural-language or channel queries (`"keys"`, `"ch 12"`, `"lead vox"`, `"stage-wing ch 11"`) across Stage & FOH consoles. Defaults to `compact: true` (`maxMatches: 5`, max `20`) with `totalMatches` and `truncated` metadata; pass `compact: false` for full untruncated traces.
+
+#### Safety Modes & Kill Switch (`read-only` | `rehearsal` | `service-lock`)
+- **`read-only` (default on boot):** All agent and UI live console writes are rejected (`403`). Tier 0 reads, meters, and diagnostics remain allowed.
+- **`rehearsal` (PIN-armed):** Tier 1 bounded live mix writes, Tier 2 staged+confirmed writes, and Booth UI PIN-armed Patch Studio pushes are allowed.
+- **`service-lock`:** Live-event safety lock blocking all Tier 1 agent writes and all Tier 2 writes.
+- **Hard `--read-only` lock:** Starting the bridge with `--read-only` or `WING_BRIDGE_READ_ONLY=1` permanently locks mode to `read-only` across UI, WS, REST, and MCP.
+- **Non-escalatable by agents:** `GET /api/v1/mode` (MCP `get_bridge_mode`) reads the current mode; `POST /api/v1/mode` (MCP `set_safety_lock`) may only de-escalate to `read-only` or `service-lock`. Any agent attempt to escalate into `rehearsal` or unlock `service-lock` is rejected with `403`.
+- **Booth UI 1-click kill switch:** Dropping down to `Service Lock` or `Read-Only` from the TopBar mode pill requires zero PIN. Escalating into `Rehearsal` or unlocking `Service Lock` requires PIN arming over `/ws`.
+
+#### Tier 1 — Structured Bounded Live Mix Writes (`rehearsal` mode only)
+All Tier 1 calls require Bearer auth, a non-empty `reason`, `controlMode === 'rehearsal'`, `!readOnlyEnforced`, live/synced target console, and `$syscfg.tcplock !== true`. No raw path writes are exposed:
+- `POST /api/v1/tier1/mute` (MCP `set_channel_mute`) — mute/unmute `ch`, `aux`, or `bus` (`main`/`mtx`/`dca` reject with `TIER2_REQUIRED`).
+- `POST /api/v1/tier1/fader` (MCP `set_fader_level`) — absolute `levelDb` or relative `deltaDb` on `ch`, `aux`, or `bus`, strictly capped at `±6 dB` per call within `-90..+10 dB` (larger moves escalate to Tier 2).
+- `POST /api/v1/tier1/send` (MCP `set_bus_send`) — `ch`/`aux` → `bus` send on/off and/or bounded `±6 dB` send level adjustment.
+- `POST /api/v1/tier1/processing` (MCP `set_channel_processing`) — toggle `ch.<N>.{gate,dyn,preins,postins}.on`.
+
+#### Tier 2 — Staged Preview + Single-Use `confirmToken` (5-Minute TTL)
+Covers `+48V` phantom power (`io.in.<GRP>.<N>.vph`), preamp gain (`io.in.<GRP>.<N>.g`), large fader/send jumps (`> ±6 dB`), `main`/`mtx`/`dca` mutes, non-headamp-owner writes (detected via `inferConsoleLinkConfig(rig)`), and coordinated dual-console routing (`StagedPatchEntry[]` compiled with `wingPatchCompiler.ts` + verified with `snapVerifier.ts` + drift checks):
+1. `POST /api/v1/tier2/stage` (MCP `stage_high_risk_change`) — performs **zero** console writes; returns exact before → after diffs, risk flags (`touchesPhantom48v`, `touchesOutputRouting`, `touchesLargeGainJump`, `touchesMasterOrDcaMute`, `touchesNonHeadampOwner`, `hasDriftConflicts`), path warnings, and a cryptographically random, single-use `confirmToken` (5-minute TTL).
+2. `POST /api/v1/tier2/confirm` (MCP `confirm_staged_change`) — requires `confirmToken`, `reason`, and explicit confirmation booleans matching every triggered risk flag (`confirmPhantom48v`, `confirmOutputRouting`, `confirmLargeGainJump`, `confirmMasterOrDcaMute`, `confirmNonHeadampOwner`, `acknowledgeDrift`). Consumes the token, writes across target console(s), and records a single atomic `rollbackId` in `audit.jsonl`.
+
+#### Persistent Append-Only Audit Log & 1-Click Undo (`bridge/.local/audit.jsonl`)
+- Every console write (Agent Tier 1/Tier 2, Booth UI Patch Studio push, and Undo) appends an NDJSON `BridgeAuditEntry` record to `<dataDir>/audit.jsonl` (gitignored, zero native dependencies) and streams live to connected booth UIs (`ActivityFeedDrawer`).
+- `GET /api/v1/audit` returns recent audit entries; `POST /api/v1/undo` (MCP `undo_action`, WS `undo_audit`) snapshots current live values, restores exact pre-write values across one or multiple consoles, appends an `actor: 'undo'` record (`revertsRollbackId`), and survives bridge restarts.
 
 ### 9.4 Private Remote Access via Tailscale Serve
-For private off-LAN diagnostic access over HTTPS without opening inbound firewall ports:
-1. Run `wing-bridge` with `WING_BRIDGE_AGENT_TOKEN` set (e.g., `export WING_BRIDGE_AGENT_TOKEN=$(openssl rand -hex 24)`) and `--host 127.0.0.1 --port 8765 --read-only`.
+For private off-LAN diagnostic or rehearsal access over HTTPS without opening inbound firewall ports:
+1. Run `wing-bridge` with `WING_BRIDGE_AGENT_TOKEN` set (e.g., `export WING_BRIDGE_AGENT_TOKEN=$(openssl rand -hex 24)`) and `--host 127.0.0.1 --port 8765` (add `--read-only` for strictly read-only deployments).
 2. Publish privately to your tailnet with `tailscale serve --bg http://127.0.0.1:8765` (never `tailscale funnel`), exposing `https://wing-bridge.tailnet-example.ts.net/mcp` and `https://wing-bridge.tailnet-example.ts.net/api/v1/*` strictly to authorized tailnet peers holding the bearer credential.
+
 

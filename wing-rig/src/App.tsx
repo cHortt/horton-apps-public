@@ -19,6 +19,7 @@ import { ConsoleStripsView } from './components/strips/ConsoleStripsView';
 import { RigDiffView } from './components/diff/RigDiffView';
 import { RigLibraryModal } from './components/library/RigLibraryModal';
 import { LiveBridgeModal } from './components/live/LiveBridgeModal';
+import { ActivityFeedDrawer } from './components/live/ActivityFeedDrawer';
 import { PROTOCOL_META, resolveNodeName, resolveTrunkName } from './schema/helpers';
 import type { RigDocument, SearchHit, TraceTarget } from './schema/rig';
 
@@ -37,6 +38,7 @@ export function App() {
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
   const [liveModalOpen, setLiveModalOpen] = useState(false);
+  const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
   const [compareProfileId, setCompareProfileId] = useState<string | null>(null);
 
   const lastBridgeRigStampRef = useRef<string | null>(null);
@@ -224,9 +226,14 @@ export function App() {
         libraryCount={Math.max(1, store.librarySummaries.length)}
         liveConnectionState={live.connectionState}
         liveMode={live.health?.mode}
+        liveControlMode={live.controlMode}
+        liveReadOnlyEnforced={live.session.readOnlyEnforced}
+        livePinConfigured={live.session.pinConfigured}
         liveArmed={live.session.armed}
         liveConsoleCount={liveConsoleCount}
         boundConsoleCount={boundConsoleCount}
+        liveAuditCount={live.auditEntries.length}
+        activityDrawerOpen={activityDrawerOpen}
         onToggleTheme={toggleTheme}
         onToggleInspector={store.toggleInspectorCollapsed}
         onToggleEditMode={() => store.setEditMode(!store.editMode)}
@@ -238,6 +245,11 @@ export function App() {
         onOpenLiveBridge={() => {
           if (!store.lockedReadOnly) setLiveModalOpen(true);
         }}
+        onToggleActivityDrawer={() => {
+          if (!store.lockedReadOnly) setActivityDrawerOpen((open) => !open);
+        }}
+        onSetControlMode={live.setControlMode}
+        onSetupPin={live.setupPin}
         onOpenSnapImport={() => openSnapModal()}
         onOpenAddGear={() => {
           if (!store.lockedReadOnly) setAddGearModalOpen(true);
@@ -470,6 +482,13 @@ export function App() {
           rig={store.rig}
           live={live}
           onClose={() => setLiveModalOpen(false)}
+        />
+      )}
+      {!store.lockedReadOnly && activityDrawerOpen && live.connectionState === 'connected' && (
+        <ActivityFeedDrawer
+          rig={store.rig}
+          live={live}
+          onClose={() => setActivityDrawerOpen(false)}
         />
       )}
     </div>

@@ -1,4 +1,5 @@
 import type {
+  BridgeControlMode,
   LiveConsoleMeters,
   LiveConsoleStatus,
   LiveMeterReading,
@@ -15,7 +16,9 @@ export interface AgentHealthResponse {
   status: 'ok';
   bridgeVersion: string;
   mode: 'live' | 'simulator';
-  readOnlyApi: true;
+  controlMode: BridgeControlMode;
+  controlModeUpdatedAt?: string;
+  readOnlyApi: boolean;
   readOnlyEnforced: boolean;
   uptimeSec: number;
   connectedWsClients: number;
@@ -36,6 +39,8 @@ export interface AgentHealthResponse {
 
 export interface AgentRigResponse {
   readOnly: true;
+  controlMode: BridgeControlMode;
+  readOnlyEnforced: boolean;
   timestamp: string;
   consoles: LiveConsoleStatus[];
   rig?: RigDocument;
@@ -74,6 +79,8 @@ export interface AgentMetersResponse {
 export interface AgentServiceBridgeAdapter {
   getBridgeVersion: () => string;
   getMode: () => 'live' | 'simulator';
+  getControlMode: () => BridgeControlMode;
+  getControlModeUpdatedAt?: () => string | undefined;
   isReadOnlyEnforced: () => boolean;
   getUptimeSec: () => number;
   getConnectedWsClients: () => number;
@@ -118,7 +125,7 @@ export function clampSampleWindowMs(raw?: number): number {
 }
 
 /**
- * Strictly read-only service shared between `/api/v1/*` REST routes and `/mcp` tools.
+ * Tier 0 read-only service shared between `/api/v1/*` REST routes and `/mcp` tools.
  * Zero console writes or mutating operations exist on this class.
  */
 export class AgentReadOnlyService {
@@ -130,12 +137,16 @@ export class AgentReadOnlyService {
 
   getV1Health(): AgentHealthResponse {
     const consoles = this.bridge.getConsoleStatuses();
+    const controlMode = this.bridge.getControlMode();
+    const readOnlyEnforced = this.bridge.isReadOnlyEnforced();
     return {
       status: 'ok',
       bridgeVersion: this.bridge.getBridgeVersion(),
       mode: this.bridge.getMode(),
-      readOnlyApi: true,
-      readOnlyEnforced: this.bridge.isReadOnlyEnforced(),
+      controlMode,
+      controlModeUpdatedAt: this.bridge.getControlModeUpdatedAt?.(),
+      readOnlyApi: readOnlyEnforced || controlMode !== 'rehearsal',
+      readOnlyEnforced,
       uptimeSec: this.bridge.getUptimeSec(),
       connectedWsClients: this.bridge.getConnectedWsClients(),
       meterStreaming: this.bridge.getMeterStreamingStatus(),
@@ -154,11 +165,15 @@ export class AgentReadOnlyService {
   getRig(options?: { compact?: boolean }): AgentRigResponse {
     const rig = this.bridge.getRigDocument();
     const consoles = this.bridge.getConsoleStatuses();
+    const controlMode = this.bridge.getControlMode();
+    const readOnlyEnforced = this.bridge.isReadOnlyEnforced();
 
     if (options?.compact) {
       const consoleNodes = rig.nodes.filter((n) => n.kind === 'console');
       return {
         readOnly: true,
+        controlMode,
+        readOnlyEnforced,
         timestamp: new Date().toISOString(),
         consoles,
         summary: {
@@ -189,6 +204,8 @@ export class AgentReadOnlyService {
 
     return {
       readOnly: true,
+      controlMode,
+      readOnlyEnforced,
       timestamp: new Date().toISOString(),
       consoles,
       rig,
@@ -252,6 +269,8 @@ export class AgentReadOnlyService {
     query: string;
     consoleId?: string;
     windowMs?: number;
+    compact?: boolean;
+    maxMatches?: number;
   }): Promise<SignalFlowDiagnosticReport> {
     const windowMs = clampSampleWindowMs(options.windowMs);
     const rig = this.bridge.getRigDocument();
@@ -284,6 +303,8 @@ export class AgentReadOnlyService {
       {
         query: options.query,
         consoleId: options.consoleId?.trim() || undefined,
+        compact: options.compact,
+        maxMatches: options.maxMatches,
       },
     );
   }

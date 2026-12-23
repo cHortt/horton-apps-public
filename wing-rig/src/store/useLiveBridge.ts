@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  BridgeAuditEntry,
   BridgeClientMessage,
+  BridgeControlMode,
+  BridgeControlModeInfo,
   BridgeServerMessage,
   ConsoleBinding,
   LiveArmSessionStatus,
@@ -27,6 +30,89 @@ const DEFAULT_SESSION: LiveArmSessionStatus = {
   pinConfigured: false,
   readOnlyEnforced: false,
 };
+
+/**
+ * Pure helper: prepends an incoming BridgeAuditEntry (deduping by id) and links
+ * `undoneBy` on the reverted entry when `incoming.revertsRollbackId` is set.
+ */
+export function mergeAuditEntry(
+  prev: BridgeAuditEntry[],
+  incoming: BridgeAuditEntry,
+  maxEntries = 100,
+): BridgeAuditEntry[] {
+  const updated = prev
+    .filter((item) => item.id !== incoming.id)
+    .map((item) => {
+      if (
+        incoming.revertsRollbackId &&
+        item.rollbackId === incoming.revertsRollbackId &&
+        !item.undoneBy
+      ) {
+        return { ...item, undoneBy: incoming.rollbackId };
+      }
+      return item;
+    });
+  return [incoming, ...updated].slice(0, Math.max(1, maxEntries));
+}
+
+/**
+ * Pure helper: determines whether a booth UI mode transition is allowed directly
+ * (1-click emergency kill-switch drop) or requires PIN arming first.
+ */
+export function evaluateBoothModeTransition(
+  currentMode: BridgeControlMode,
+  targetMode: BridgeControlMode,
+  isPinArmed: boolean,
+  readOnlyEnforced: boolean,
+): { allowed: boolean; needsPin: boolean; reason?: string } {
+  if (readOnlyEnforced) {
+    return {
+      allowed: false,
+      needsPin: false,
+      reason: 'Bridge is hard-locked to Read-Only (--read-only CLI flag).',
+    };
+  }
+  if (currentMode === targetMode) {
+    return { allowed: true, needsPin: false };
+  }
+  const requiresPin =
+    targetMode === 'rehearsal' ||
+    (currentMode === 'service-lock' && targetMode !== 'service-lock');
+  if (requiresPin && !isPinArmed) {
+    return {
+      allowed: false,
+      needsPin: true,
+      reason:
+        currentMode === 'service-lock'
+          ? 'Enter bridge PIN to unlock Service Lock.'
+          : 'Enter bridge PIN to enable Rehearsal mode.',
+    };
+  }
+  return { allowed: true, needsPin: false };
+}
+
+/**
+ * Formats an audit entry ISO timestamp as a concise relative string ("just now", "2m ago", or local time).
+ */
+export function formatRelativeAuditTime(iso: string, nowMs = Date.now()): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
 
 /**
  * Maps a dBFS meter reading (-60..0 dBFS) onto a 0..100 bar percentage for UI rendering.
@@ -152,6 +238,21 @@ export interface LiveRollbackExecutionResult {
   restoredWrites?: number;
 }
 
+export interface LiveModeChangeResult {
+  ok: boolean;
+  error?: string;
+  controlMode?: BridgeControlModeInfo;
+}
+
+export interface LiveUndoAuditResult {
+  ok: boolean;
+  error?: string;
+  rollbackId?: string;
+  revertedRollbackId: string;
+  restoredWrites?: number;
+  auditEntry?: BridgeAuditEntry;
+}
+
 export interface UseLiveBridgeOptions {
   /** Disabled completely when viewing an embedded/locked read-only share link */
   disabled?: boolean;
@@ -163,9 +264,12 @@ export interface LiveBridgeController {
   bridgeUrl: string;
   setBridgeUrl: (url: string) => void;
   health: LiveBridgeHealth | null;
+  controlMode: BridgeControlMode;
+  controlModeInfo: BridgeControlModeInfo | null;
   session: LiveArmSessionStatus;
   armMessage: string | null;
   recentChanges: LiveChangeEvent[];
+  auditEntries: BridgeAuditEntry[];
   metersByConsole: ConsoleMetersMap;
   metersSubscribed: boolean;
   lastError: string | null;
@@ -181,6 +285,12 @@ export interface LiveBridgeController {
   setupPin: (newPin: string, currentPin?: string) => void;
   armSession: (pin: string) => void;
   disarmSession: () => void;
+  setControlMode: (
+    mode: BridgeControlMode,
+    options?: { reason?: string; pin?: string },
+  ) => Promise<LiveModeChangeResult>;
+  refreshAuditHistory: (limit?: number) => void;
+  undoAuditAction: (rollbackId: string, reason?: string) => Promise<LiveUndoAuditResult>;
   previewPush: (
     entries: StagedPatchEntry[],
     headampOwnerConsoleId?: string,
@@ -203,9 +313,12 @@ export function useLiveBridge({
   const [bridgeUrl, setBridgeUrlState] = useState<string>(readSavedBridgeUrl);
   const [connectionState, setConnectionState] = useState<LiveConnectionState>('disconnected');
   const [health, setHealth] = useState<LiveBridgeHealth | null>(null);
+  const [controlMode, setControlModeState] = useState<BridgeControlMode>('read-only');
+  const [controlModeInfo, setControlModeInfo] = useState<BridgeControlModeInfo | null>(null);
   const [session, setSession] = useState<LiveArmSessionStatus>(DEFAULT_SESSION);
   const [armMessage, setArmMessage] = useState<string | null>(null);
   const [recentChanges, setRecentChanges] = useState<LiveChangeEvent[]>([]);
+  const [auditEntries, setAuditEntries] = useState<BridgeAuditEntry[]>([]);
   const [metersByConsole, setMetersByConsole] = useState<ConsoleMetersMap>({});
   const [metersSubscribed, setMetersSubscribed] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -224,6 +337,8 @@ export function useLiveBridge({
   const pendingRollbackRef = useRef<Map<string, (res: LiveRollbackExecutionResult) => void>>(
     new Map(),
   );
+  const pendingModeRef = useRef<Map<string, (res: LiveModeChangeResult) => void>>(new Map());
+  const pendingUndoRef = useRef<Map<string, (res: LiveUndoAuditResult) => void>>(new Map());
 
   useEffect(() => {
     onReceiveRigRef.current = onReceiveRig;
@@ -266,8 +381,11 @@ export function useLiveBridge({
     }
     setConnectionState('disconnected');
     setHealth(null);
+    setControlModeState('read-only');
+    setControlModeInfo(null);
     setSession(DEFAULT_SESSION);
     setArmMessage(null);
+    setAuditEntries([]);
     setMetersByConsole({});
     setMetersSubscribed(false);
     setLastError(null);
@@ -334,12 +452,24 @@ export function useLiveBridge({
       switch (msg.type) {
         case 'hello':
           setHealth(msg.health);
+          setControlModeState(msg.health.controlMode ?? 'read-only');
+          setControlModeInfo({
+            mode: msg.health.controlMode ?? 'read-only',
+            readOnlyEnforced: msg.health.readOnlyEnforced,
+            updatedAt: msg.health.controlModeUpdatedAt ?? new Date().toISOString(),
+            updatedBy: 'boot',
+            reason: msg.health.controlModeReason,
+          });
           setSession(msg.session ?? DEFAULT_SESSION);
           setRecentChanges(msg.health.recentChanges ?? []);
+          setAuditEntries(msg.auditEntries ?? msg.health.auditEntries ?? []);
           onReceiveRigRef.current(msg.rig, 'initial');
           break;
         case 'health':
           setHealth(msg.health);
+          if (msg.health.controlMode) {
+            setControlModeState(msg.health.controlMode);
+          }
           setSession((prev) => ({
             ...prev,
             pinConfigured: msg.health.pinConfigured,
@@ -348,7 +478,52 @@ export function useLiveBridge({
           if (msg.health.recentChanges) {
             setRecentChanges(msg.health.recentChanges);
           }
+          if (msg.health.auditEntries) {
+            setAuditEntries(msg.health.auditEntries);
+          }
           break;
+        case 'control_mode':
+          setControlModeState(msg.controlMode.mode);
+          setControlModeInfo(msg.controlMode);
+          break;
+        case 'mode_result': {
+          setControlModeState(msg.controlMode.mode);
+          setControlModeInfo(msg.controlMode);
+          const resolve = pendingModeRef.current.get(msg.requestId);
+          if (resolve) {
+            pendingModeRef.current.delete(msg.requestId);
+            resolve({
+              ok: msg.ok,
+              error: msg.error,
+              controlMode: msg.controlMode,
+            });
+          }
+          break;
+        }
+        case 'audit_entry':
+          setAuditEntries((prev) => mergeAuditEntry(prev, msg.entry));
+          break;
+        case 'audit_history':
+          setAuditEntries(msg.entries);
+          break;
+        case 'undo_result': {
+          if (msg.auditEntry) {
+            setAuditEntries((prev) => mergeAuditEntry(prev, msg.auditEntry!));
+          }
+          const resolve = pendingUndoRef.current.get(msg.requestId);
+          if (resolve) {
+            pendingUndoRef.current.delete(msg.requestId);
+            resolve({
+              ok: msg.ok,
+              error: msg.error,
+              rollbackId: msg.rollbackId,
+              revertedRollbackId: msg.revertedRollbackId,
+              restoredWrites: msg.restoredWrites,
+              auditEntry: msg.auditEntry,
+            });
+          }
+          break;
+        }
         case 'rig_state':
           onReceiveRigRef.current(msg.rig, msg.source);
           break;
@@ -538,6 +713,85 @@ export function useLiveBridge({
     sendMessage({ type: 'disarm_session' });
   }, [sendMessage]);
 
+  const setControlMode = useCallback(
+    (
+      mode: BridgeControlMode,
+      options?: { reason?: string; pin?: string },
+    ): Promise<LiveModeChangeResult> => {
+      return new Promise((resolve) => {
+        const requestId = `md-${Date.now().toString(36)}-${reqSeqRef.current++}`;
+        const timer = window.setTimeout(() => {
+          pendingModeRef.current.delete(requestId);
+          resolve({ ok: false, error: 'Timed out waiting for bridge mode change.' });
+        }, 6000);
+
+        pendingModeRef.current.set(requestId, (result) => {
+          window.clearTimeout(timer);
+          resolve(result);
+        });
+
+        const sent = sendMessage({
+          type: 'set_control_mode',
+          requestId,
+          mode,
+          reason: options?.reason,
+          pin: options?.pin,
+        });
+        if (!sent) {
+          window.clearTimeout(timer);
+          pendingModeRef.current.delete(requestId);
+          resolve({ ok: false, error: 'Not connected to LAN bridge.' });
+        }
+      });
+    },
+    [sendMessage],
+  );
+
+  const refreshAuditHistory = useCallback(
+    (limit = 60) => {
+      sendMessage({ type: 'get_audit_history', limit });
+    },
+    [sendMessage],
+  );
+
+  const undoAuditAction = useCallback(
+    (rollbackId: string, reason?: string): Promise<LiveUndoAuditResult> => {
+      return new Promise((resolve) => {
+        const requestId = `ua-${Date.now().toString(36)}-${reqSeqRef.current++}`;
+        const timer = window.setTimeout(() => {
+          pendingUndoRef.current.delete(requestId);
+          resolve({
+            ok: false,
+            revertedRollbackId: rollbackId,
+            error: 'Timed out waiting for undo confirmation.',
+          });
+        }, 10_000);
+
+        pendingUndoRef.current.set(requestId, (result) => {
+          window.clearTimeout(timer);
+          resolve(result);
+        });
+
+        const sent = sendMessage({
+          type: 'undo_audit',
+          requestId,
+          rollbackId,
+          reason,
+        });
+        if (!sent) {
+          window.clearTimeout(timer);
+          pendingUndoRef.current.delete(requestId);
+          resolve({
+            ok: false,
+            revertedRollbackId: rollbackId,
+            error: 'Not connected to LAN bridge.',
+          });
+        }
+      });
+    },
+    [sendMessage],
+  );
+
   const previewPush = useCallback(
     (
       entries: StagedPatchEntry[],
@@ -655,9 +909,12 @@ export function useLiveBridge({
     bridgeUrl,
     setBridgeUrl,
     health,
+    controlMode,
+    controlModeInfo,
     session,
     armMessage,
     recentChanges,
+    auditEntries,
     metersByConsole,
     metersSubscribed,
     lastError,
@@ -673,6 +930,9 @@ export function useLiveBridge({
     setupPin,
     armSession,
     disarmSession,
+    setControlMode,
+    refreshAuditHistory,
+    undoAuditAction,
     previewPush,
     executePush,
     rollbackPush,

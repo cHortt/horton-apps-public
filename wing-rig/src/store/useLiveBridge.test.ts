@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { LiveConsoleMeters } from '../schema/live';
+import type { BridgeAuditEntry, LiveConsoleMeters } from '../schema/live';
 import {
   applyIncomingMeterFrame,
   buildDefaultBridgeWsUrl,
+  evaluateBoothModeTransition,
   formatMeterDb,
+  formatRelativeAuditTime,
   isLocalLanHostname,
+  mergeAuditEntry,
   meterDbToPercent,
   normalizeBridgeWsUrl,
 } from './useLiveBridge';
@@ -130,5 +133,121 @@ describe('useLiveBridge meter helpers & state updates', () => {
     const afterFoh = applyIncomingMeterFrame(afterStage, [fohFrame]);
     expect(afterFoh['stage-wing']?.['ch:1']?.postFaderDb).toBe(-18);
     expect(afterFoh['foh-wing']?.['ch:17']?.clip).toBe(true);
+  });
+});
+
+describe('useLiveBridge Phase 2 control mode pill & Activity Feed state helpers', () => {
+  it('allows instant 1-click kill-switch drops without PIN and requires PIN for escalation or unlocking service-lock', () => {
+    // Hard --read-only lock blocks all mode changes
+    expect(evaluateBoothModeTransition('read-only', 'rehearsal', true, true)).toMatchObject({
+      allowed: false,
+      needsPin: false,
+    });
+    expect(evaluateBoothModeTransition('read-only', 'service-lock', false, true)).toMatchObject({
+      allowed: false,
+      needsPin: false,
+    });
+
+    // Dropping down to Service Lock or Read-Only from Rehearsal requires NO PIN
+    expect(evaluateBoothModeTransition('rehearsal', 'service-lock', false, false)).toEqual({
+      allowed: true,
+      needsPin: false,
+    });
+    expect(evaluateBoothModeTransition('rehearsal', 'read-only', false, false)).toEqual({
+      allowed: true,
+      needsPin: false,
+    });
+    expect(evaluateBoothModeTransition('read-only', 'service-lock', false, false)).toEqual({
+      allowed: true,
+      needsPin: false,
+    });
+
+    // Escalating into Rehearsal or leaving Service Lock requires PIN when unarmed
+    expect(evaluateBoothModeTransition('read-only', 'rehearsal', false, false)).toMatchObject({
+      allowed: false,
+      needsPin: true,
+    });
+    expect(evaluateBoothModeTransition('service-lock', 'read-only', false, false)).toMatchObject({
+      allowed: false,
+      needsPin: true,
+    });
+    expect(evaluateBoothModeTransition('service-lock', 'rehearsal', false, false)).toMatchObject({
+      allowed: false,
+      needsPin: true,
+    });
+
+    // When PIN-armed, escalation and unlocking Service Lock succeed directly
+    expect(evaluateBoothModeTransition('read-only', 'rehearsal', true, false)).toEqual({
+      allowed: true,
+      needsPin: false,
+    });
+    expect(evaluateBoothModeTransition('service-lock', 'read-only', true, false)).toEqual({
+      allowed: true,
+      needsPin: false,
+    });
+  });
+
+  it('merges live audit entries, deduplicates by id, and links undoneBy on undo records', () => {
+    const entry1: BridgeAuditEntry = {
+      id: 'aud-1',
+      rollbackId: 'rb-1',
+      timestamp: '2026-12-23T12:00:00.000Z',
+      actor: 'agent',
+      tier: 1,
+      mode: 'rehearsal',
+      action: 'tier1.mute',
+      reason: 'Mute channel 11',
+      consoleNodeId: 'foh-wing',
+      changes: [
+        {
+          consoleNodeId: 'foh-wing',
+          path: 'ch.11.mute',
+          before: false,
+          after: true,
+          summary: 'Mute CH 11',
+        },
+      ],
+    };
+
+    const after1 = mergeAuditEntry([], entry1);
+    expect(after1).toHaveLength(1);
+    // Dedupes duplicate delivery of the same entry id
+    expect(mergeAuditEntry(after1, entry1)).toHaveLength(1);
+
+    const undoEntry: BridgeAuditEntry = {
+      id: 'aud-2',
+      rollbackId: 'rb-2',
+      timestamp: '2026-12-23T12:00:15.000Z',
+      actor: 'undo',
+      tier: 1,
+      mode: 'rehearsal',
+      action: 'undo',
+      reason: '1-click Undo',
+      consoleNodeId: 'foh-wing',
+      revertsRollbackId: 'rb-1',
+      changes: [
+        {
+          consoleNodeId: 'foh-wing',
+          path: 'ch.11.mute',
+          before: true,
+          after: false,
+          summary: 'Restore ch.11.mute -> false',
+        },
+      ],
+    };
+
+    const afterUndo = mergeAuditEntry(after1, undoEntry);
+    expect(afterUndo).toHaveLength(2);
+    expect(afterUndo[0].id).toBe('aud-2');
+    expect(afterUndo[1].id).toBe('aud-1');
+    expect(afterUndo[1].undoneBy).toBe('rb-2');
+  });
+
+  it('formats relative audit timestamps cleanly', () => {
+    const now = Date.parse('2026-12-23T12:05:00.000Z');
+    expect(formatRelativeAuditTime('2026-12-23T12:04:55.000Z', now)).toBe('just now');
+    expect(formatRelativeAuditTime('2026-12-23T12:04:30.000Z', now)).toBe('30s ago');
+    expect(formatRelativeAuditTime('2026-12-23T12:02:00.000Z', now)).toBe('3m ago');
+    expect(formatRelativeAuditTime('2026-12-23T10:00:00.000Z', now)).toBe('2h ago');
   });
 });

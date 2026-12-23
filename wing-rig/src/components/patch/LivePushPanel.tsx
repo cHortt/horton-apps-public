@@ -298,6 +298,26 @@ export function LivePushPanel({
         </form>
       )}
 
+      {!session.readOnlyEnforced && session.armed && live.controlMode !== 'rehearsal' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-950 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              Bridge control mode is currently{' '}
+              <strong className="font-mono uppercase">{live.controlMode}</strong>. Switch to{' '}
+              <strong>Rehearsal</strong> mode to execute live pushes.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void live.setControlMode('rehearsal', { reason: 'Patch Studio live push' })}
+            className="rounded-[2px] bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 px-2.5 py-1 font-mono text-[11px] font-bold text-white dark:text-slate-950 cursor-pointer"
+          >
+            Enable Rehearsal Mode
+          </button>
+        </div>
+      )}
+
       {live.armMessage && (
         <div className="rounded-[2px] border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3 py-1.5 text-[11px] text-slate-700 dark:text-slate-300">
           {live.armMessage}

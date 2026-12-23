@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Download,
   FileUp,
   FolderOpen,
   GitBranch,
   GitCompare,
+  KeyRound,
   Lock,
   Moon,
   MoreHorizontal,
@@ -16,6 +18,8 @@ import {
   Radio,
   Search,
   Share2,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
   Sun,
   Unlock,
@@ -23,11 +27,16 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import type { BridgeControlMode } from '../schema/live';
 import type { RigDocument, SearchHit } from '../schema/rig';
 import { searchRig } from '../schema/helpers';
 import type { AppViewMode } from '../store/useRigStore';
 import type { ShareSource } from '../store/shareLink';
-import type { LiveConnectionState } from '../store/useLiveBridge';
+import {
+  evaluateBoothModeTransition,
+  type LiveConnectionState,
+  type LiveModeChangeResult,
+} from '../store/useLiveBridge';
 
 interface TopBarProps {
   rig: RigDocument;
@@ -43,9 +52,14 @@ interface TopBarProps {
   libraryCount: number;
   liveConnectionState: LiveConnectionState;
   liveMode?: 'live' | 'simulator';
+  liveControlMode: BridgeControlMode;
+  liveReadOnlyEnforced: boolean;
+  livePinConfigured: boolean;
   liveArmed?: boolean;
   liveConsoleCount: number;
   boundConsoleCount: number;
+  liveAuditCount: number;
+  activityDrawerOpen: boolean;
   onToggleTheme: () => void;
   onToggleInspector: () => void;
   onToggleEditMode: () => void;
@@ -53,6 +67,12 @@ interface TopBarProps {
   onToggleView: (view: AppViewMode) => void;
   onOpenLibrary: () => void;
   onOpenLiveBridge: () => void;
+  onToggleActivityDrawer: () => void;
+  onSetControlMode: (
+    mode: BridgeControlMode,
+    options?: { reason?: string; pin?: string },
+  ) => Promise<LiveModeChangeResult>;
+  onSetupPin: (newPin: string) => void;
   onOpenSnapImport: () => void;
   onOpenAddGear: () => void;
   onOpenShare: () => void;
@@ -75,9 +95,14 @@ export function TopBar({
   libraryCount,
   liveConnectionState,
   liveMode,
+  liveControlMode,
+  liveReadOnlyEnforced,
+  livePinConfigured,
   liveArmed,
   liveConsoleCount,
   boundConsoleCount,
+  liveAuditCount,
+  activityDrawerOpen,
   onToggleTheme,
   onToggleInspector,
   onToggleEditMode,
@@ -85,6 +110,9 @@ export function TopBar({
   onToggleView,
   onOpenLibrary,
   onOpenLiveBridge,
+  onToggleActivityDrawer,
+  onSetControlMode,
+  onSetupPin,
   onOpenSnapImport,
   onOpenAddGear,
   onOpenShare,
@@ -97,14 +125,19 @@ export function TopBar({
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [pendingModeTarget, setPendingModeTarget] = useState<BridgeControlMode | null>(null);
+  const [modePinDraft, setModePinDraft] = useState('');
+  const [modeError, setModeError] = useState<string | null>(null);
+  const [modeBusy, setModeBusy] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement>(null);
   const mobileMenuRef = useRef<HTMLDivElement>(null);
+  const modePopoverRef = useRef<HTMLDivElement>(null);
   const rigFileInputRef = useRef<HTMLInputElement>(null);
 
   const hits = useMemo(() => searchRig(rig, query), [rig, query]);
 
-  // '/' keyboard shortcut focuses global search-and-trace; Escape closes mobile overlays
+  // '/' keyboard shortcut focuses global search-and-trace; Escape closes mobile overlays & mode PIN prompt
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -115,6 +148,11 @@ export function TopBar({
         }
         if (mobileMenuOpen) {
           setMobileMenuOpen(false);
+        }
+        if (pendingModeTarget) {
+          setPendingModeTarget(null);
+          setModePinDraft('');
+          setModeError(null);
         }
         return;
       }
@@ -134,7 +172,7 @@ export function TopBar({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileSearchOpen, mobileMenuOpen]);
+  }, [mobileSearchOpen, mobileMenuOpen, pendingModeTarget]);
 
   useEffect(() => {
     if (mobileSearchOpen) {
@@ -153,6 +191,74 @@ export function TopBar({
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [mobileMenuOpen]);
+
+  // Close mode PIN popover on outside pointer click
+  useEffect(() => {
+    if (!pendingModeTarget) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (modePopoverRef.current && !modePopoverRef.current.contains(e.target as Node)) {
+        setPendingModeTarget(null);
+        setModePinDraft('');
+        setModeError(null);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [pendingModeTarget]);
+
+  const handleRequestModeSwitch = async (target: BridgeControlMode) => {
+    if (modeBusy) return;
+    setModeError(null);
+    const check = evaluateBoothModeTransition(
+      liveControlMode,
+      target,
+      Boolean(liveArmed),
+      liveReadOnlyEnforced,
+    );
+    if (!check.allowed) {
+      if (check.needsPin) {
+        setPendingModeTarget(target);
+        setModePinDraft('');
+        return;
+      }
+      setModeError(check.reason ?? 'Mode change blocked.');
+      return;
+    }
+    if (target === liveControlMode) return;
+    setModeBusy(true);
+    try {
+      const res = await onSetControlMode(target);
+      if (!res.ok) {
+        setModeError(res.error ?? 'Failed to switch mode.');
+      } else {
+        setPendingModeTarget(null);
+      }
+    } finally {
+      setModeBusy(false);
+    }
+  };
+
+  const handleSubmitModePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingModeTarget || !modePinDraft.trim() || modeBusy) return;
+    setModeError(null);
+    setModeBusy(true);
+    try {
+      const pin = modePinDraft.trim();
+      if (!livePinConfigured) {
+        onSetupPin(pin);
+      }
+      const res = await onSetControlMode(pendingModeTarget, { pin });
+      if (!res.ok) {
+        setModeError(res.error ?? 'Incorrect PIN or mode change rejected.');
+      } else {
+        setPendingModeTarget(null);
+        setModePinDraft('');
+      }
+    } finally {
+      setModeBusy(false);
+    }
+  };
 
   const handleRigFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -483,6 +589,43 @@ export function TopBar({
                         </span>
                       )}
                     </button>
+
+                    {liveConnectionState === 'connected' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onToggleActivityDrawer();
+                            setMobileMenuOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/70 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Activity className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                            <span>Activity Feed &amp; Undo</span>
+                          </span>
+                          {liveAuditCount > 0 && (
+                            <span className="rounded-[1px] bg-sky-600 dark:bg-sky-400 px-1.5 py-0 font-mono text-[10px] font-bold text-white dark:text-slate-950">
+                              {liveAuditCount}
+                            </span>
+                          )}
+                        </button>
+
+                        {!liveReadOnlyEnforced && liveControlMode !== 'service-lock' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleRequestModeSwitch('service-lock');
+                              setMobileMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left font-semibold text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                            <span>Engage Service Lock (1-Click)</span>
+                          </button>
+                        )}
+                      </>
+                    )}
 
                     <button
                       type="button"
@@ -825,7 +968,7 @@ export function TopBar({
                   liveConnectionState === 'connected'
                     ? liveArmed
                       ? `Live Bridge ARMED (${liveConsoleCount}/${boundConsoleCount} console(s) synced) — click to disarm or manage`
-                      : `Live Read-Only Bridge connected (${liveConsoleCount}/${boundConsoleCount} console(s) synced)`
+                      : `Live Bridge connected (${liveConsoleCount}/${boundConsoleCount} console(s) synced)`
                     : 'Connect to local WING LAN Bridge for live console sync & staged push'
                 }
                 className={`inline-flex items-center gap-1.5 rounded-[2px] border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
@@ -868,6 +1011,163 @@ export function TopBar({
                   </span>
                 )}
               </button>
+
+              {liveConnectionState === 'connected' && (
+                <>
+                  {/* Bridge Control Mode / Kill-Switch Pill */}
+                  <div ref={modePopoverRef} className="relative">
+                    {liveReadOnlyEnforced ? (
+                      <span
+                        title="Bridge was started with --read-only; runtime mode escalation is permanently locked out."
+                        className="inline-flex items-center gap-1 rounded-[2px] border border-slate-400 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 px-2 py-1.5 font-mono text-[10.5px] font-bold text-slate-700 dark:text-slate-200 select-none"
+                      >
+                        <Lock className="w-3 h-3 text-slate-500 dark:text-slate-400" />
+                        <span>Read-Only (CLI Lock)</span>
+                      </span>
+                    ) : (
+                      <div
+                        role="group"
+                        aria-label="Bridge safety control mode"
+                        className="inline-flex items-center rounded-[2px] border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#0b111d] p-0.5 font-mono text-[10.5px]"
+                      >
+                        <button
+                          type="button"
+                          disabled={modeBusy}
+                          onClick={() => void handleRequestModeSwitch('read-only')}
+                          title={
+                            liveControlMode === 'service-lock'
+                              ? 'Unlock Service Lock to Read-Only (requires PIN)'
+                              : 'Switch to Read-Only (1-click, no PIN required)'
+                          }
+                          className={`inline-flex items-center gap-1 rounded-[1px] px-2 py-1 font-semibold transition-colors cursor-pointer ${
+                            liveControlMode === 'read-only'
+                              ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950 shadow-2xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          <span>Read-Only</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={modeBusy}
+                          onClick={() => void handleRequestModeSwitch('rehearsal')}
+                          title="Enable Rehearsal Mode for Agent Tier 1/2 & Patch Studio pushes (requires PIN)"
+                          className={`inline-flex items-center gap-1 rounded-[1px] px-2 py-1 font-semibold transition-colors cursor-pointer ${
+                            liveControlMode === 'rehearsal'
+                              ? 'bg-amber-500 text-slate-950 shadow-2xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300'
+                          }`}
+                        >
+                          <Unlock className="w-3 h-3" />
+                          <span>Rehearsal</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={modeBusy}
+                          onClick={() => void handleRequestModeSwitch('service-lock')}
+                          title="Emergency 1-click Service Lock kill switch (blocks all agent & Tier 2 writes immediately without PIN)"
+                          className={`inline-flex items-center gap-1 rounded-[1px] px-2 py-1 font-bold transition-colors cursor-pointer ${
+                            liveControlMode === 'service-lock'
+                              ? 'bg-rose-600 text-white dark:bg-rose-500 dark:text-slate-950 shadow-2xs'
+                              : 'text-rose-700 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/60'
+                          }`}
+                        >
+                          <ShieldAlert className="w-3 h-3" />
+                          <span>Service Lock</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Inline PIN prompt when escalating to Rehearsal or unlocking Service Lock */}
+                    {pendingModeTarget && !liveReadOnlyEnforced && (
+                      <form
+                        onSubmit={(e) => void handleSubmitModePin(e)}
+                        className="absolute right-0 top-full mt-1.5 w-72 rounded-[2px] border border-amber-400 dark:border-amber-600 bg-white dark:bg-[#111827] p-3 shadow-xl z-50 space-y-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
+                            <KeyRound className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                            <span>
+                              {pendingModeTarget === 'rehearsal'
+                                ? 'PIN Required: Enable Rehearsal'
+                                : 'PIN Required: Unlock Service Lock'}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Cancel mode switch"
+                            onClick={() => {
+                              setPendingModeTarget(null);
+                              setModePinDraft('');
+                              setModeError(null);
+                            }}
+                            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="password"
+                            autoFocus
+                            value={modePinDraft}
+                            onChange={(e) => setModePinDraft(e.target.value)}
+                            placeholder={
+                              liveMode === 'simulator'
+                                ? 'Sim PIN (1234)'
+                                : livePinConfigured
+                                  ? 'Enter bridge PIN'
+                                  : 'Create PIN (4+ chars)'
+                            }
+                            className="flex-1 min-w-0 rounded-[2px] border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090d14] px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            disabled={modeBusy || !modePinDraft.trim()}
+                            className="shrink-0 rounded-[2px] bg-amber-600 hover:bg-amber-700 dark:bg-amber-500 dark:hover:bg-amber-400 px-2.5 py-1 font-mono text-[11px] font-bold text-white dark:text-slate-950 disabled:opacity-40 cursor-pointer"
+                          >
+                            Unlock
+                          </button>
+                        </div>
+                        {modeError && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-400">
+                            {modeError}
+                          </div>
+                        )}
+                      </form>
+                    )}
+                  </div>
+
+                  {/* Activity Feed & 1-Click Undo Drawer Toggle */}
+                  <button
+                    type="button"
+                    onClick={onToggleActivityDrawer}
+                    title="Open live Activity Feed & 1-click Undo audit drawer"
+                    className={`inline-flex items-center gap-1.5 rounded-[2px] border px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                      activityDrawerOpen
+                        ? 'border-sky-500 bg-sky-600 text-white dark:bg-sky-500 dark:text-slate-950'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 hover:border-sky-500'
+                    }`}
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    <span>Activity</span>
+                    {liveAuditCount > 0 && (
+                      <span
+                        className={`rounded-[1px] px-1 py-0 font-mono text-[10px] font-bold ${
+                          activityDrawerOpen
+                            ? 'bg-white/25 text-white dark:bg-slate-950/25 dark:text-slate-950'
+                            : 'bg-sky-100 dark:bg-sky-950 text-sky-800 dark:text-sky-300'
+                        }`}
+                      >
+                        {liveAuditCount}
+                      </span>
+                    )}
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"

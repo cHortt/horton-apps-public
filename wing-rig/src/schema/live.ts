@@ -192,9 +192,46 @@ export interface LiveConsoleMeters {
   readings: LiveMeterReading[];
 }
 
+export type BridgeControlMode = 'read-only' | 'rehearsal' | 'service-lock';
+
+export interface BridgeControlModeInfo {
+  mode: BridgeControlMode;
+  readOnlyEnforced: boolean;
+  updatedAt: string;
+  updatedBy: 'boot' | 'booth-ui' | 'agent';
+  reason?: string;
+}
+
+export interface BridgeAuditChange {
+  consoleNodeId: string;
+  path: string;
+  before: WingPrimitiveValue | undefined;
+  after: WingPrimitiveValue;
+  summary: string;
+}
+
+export interface BridgeAuditEntry {
+  id: string;
+  rollbackId: string;
+  timestamp: string;
+  actor: 'agent' | 'booth-ui' | 'undo';
+  tier: 1 | 2;
+  mode: BridgeControlMode;
+  action: string;
+  reason: string;
+  consoleNodeId: string;
+  changes: BridgeAuditChange[];
+  revertsRollbackId?: string;
+  undoneBy?: string;
+}
+
 export interface LiveBridgeHealth {
   bridgeVersion: string;
   mode: 'live' | 'simulator';
+  /** Runtime bridge safety mode (defaults to 'read-only' on boot) */
+  controlMode: BridgeControlMode;
+  controlModeUpdatedAt?: string;
+  controlModeReason?: string;
   /** True when the bridge was started in strict --read-only mode (disables all console writes) */
   readOnlyEnforced: boolean;
   pinConfigured: boolean;
@@ -206,6 +243,8 @@ export interface LiveBridgeHealth {
   discoveredConsoles: WingDiscoveryInfo[];
   recentChanges: LiveChangeEvent[];
   rollbacks: LiveRollbackRecord[];
+  /** Recent persistent audit entries for the Activity Feed & Undo drawer */
+  auditEntries?: BridgeAuditEntry[];
 }
 
 export type BridgeServerMessage =
@@ -214,6 +253,7 @@ export type BridgeServerMessage =
       health: LiveBridgeHealth;
       rig: RigDocument;
       session: LiveArmSessionStatus;
+      auditEntries?: BridgeAuditEntry[];
     }
   | {
       type: 'rig_state';
@@ -225,6 +265,35 @@ export type BridgeServerMessage =
   | {
       type: 'health';
       health: LiveBridgeHealth;
+    }
+  | {
+      type: 'control_mode';
+      controlMode: BridgeControlModeInfo;
+    }
+  | {
+      type: 'mode_result';
+      requestId: string;
+      ok: boolean;
+      error?: string;
+      controlMode: BridgeControlModeInfo;
+    }
+  | {
+      type: 'audit_entry';
+      entry: BridgeAuditEntry;
+    }
+  | {
+      type: 'audit_history';
+      entries: BridgeAuditEntry[];
+    }
+  | {
+      type: 'undo_result';
+      requestId: string;
+      ok: boolean;
+      error?: string;
+      rollbackId?: string;
+      revertedRollbackId: string;
+      restoredWrites?: number;
+      auditEntry?: BridgeAuditEntry;
     }
   | {
       type: 'live_change';
@@ -300,6 +369,23 @@ export type BridgeClientMessage =
     }
   | {
       type: 'disarm_session';
+    }
+  | {
+      type: 'set_control_mode';
+      requestId?: string;
+      mode: BridgeControlMode;
+      reason?: string;
+      pin?: string;
+    }
+  | {
+      type: 'get_audit_history';
+      limit?: number;
+    }
+  | {
+      type: 'undo_audit';
+      requestId: string;
+      rollbackId: string;
+      reason?: string;
     }
   | {
       type: 'preview_push';
