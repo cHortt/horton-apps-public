@@ -158,9 +158,10 @@ interface TimedMeterSample {
 
 type InFlightAudioRequest =
   | { kind: 'def'; path: string; syncId: number }
+  | { kind: 'readbackDef'; path: string }
   | { kind: 'data'; path: string; syncId: number }
   | { kind: 'keepalive'; path: string }
-  | { kind: 'readback'; path: string };
+  | { kind: 'readback'; path: string; onDone?: () => void };
 
 type SyncPhase = 'idle' | 'defs' | 'data' | 'live' | 'error';
 
@@ -679,11 +680,23 @@ export class WingTcpClient extends EventEmitter {
   }
 
   /**
+   * Writes a single verified parameter mutation over Native TCP 2222 Channel 2
+   * and immediately requests read-back confirmation.
+   */
+  setParameter(
+    dottedPath: string,
+    value: string | number | boolean,
+  ): { ok: true; written: number } | { ok: false; error: string } {
+    return this.writeParameters([{ path: dottedPath, value }]);
+  }
+
+  /**
    * Writes a batch of verified parameter mutations over Native TCP 2222 Channel 2
    * and immediately requests read-back confirmation for each touched path.
    */
   writeParameters(
     writes: Array<{ path: string; value: string | number | boolean }>,
+    onAllReadbacksDone?: () => void,
   ): { ok: true; written: number } | { ok: false; error: string } {
     if (!this.allowWrites) {
       return { ok: false, error: 'Client is strictly read-only; console writes are disabled.' };
@@ -695,23 +708,78 @@ export class WingTcpClient extends EventEmitter {
       return { ok: false, error: 'Console $syscfg.tcplock is ON; remote writes are blocked by the desk.' };
     }
     if (writes.length === 0) {
+      onAllReadbacksDone?.();
       return { ok: true, written: 0 };
     }
 
     const frames: Buffer[] = [];
+    const queued: InFlightAudioRequest[] = [];
+    let remainingReadbacks = writes.length;
+    const handleOneDone = onAllReadbacksDone
+      ? () => {
+          remainingReadbacks -= 1;
+          if (remainingReadbacks <= 0) {
+            onAllReadbacksDone();
+          }
+        }
+      : undefined;
+
     for (const w of writes) {
       frames.push(encodePathTokens(w.path));
       frames.push(encodeValueToken(w.value));
+      // If this leaf's hash was not previously seen during sync (e.g. newly initialized leaf),
+      // request its definition first so the subsequent readback hash resolves cleanly.
+      if (!this.pathToHash.has(w.path)) {
+        frames.push(encodeDefRequest(w.path));
+        queued.push({ kind: 'readbackDef', path: w.path });
+      }
       // Request readback confirmation so live mirror updates from actual console response
       frames.push(encodeDataRequest(w.path));
+      queued.push({ kind: 'readback', path: w.path, onDone: handleOneDone });
     }
 
     if (this.sendAudioEnginePayload(Buffer.concat(frames))) {
-      for (const w of writes) {
-        this.inFlightRequests.push({ kind: 'readback', path: w.path });
+      for (const req of queued) {
+        this.inFlightRequests.push(req);
       }
+    } else {
+      return { ok: false, error: 'Failed to transmit write payload over TCP socket.' };
     }
     return { ok: true, written: writes.length };
+  }
+
+  /**
+   * Writes a batch of verified parameter mutations and waits briefly for the console's
+   * read-back confirmation (0xde) so the local ae_data mirror reflects the confirmed values.
+   */
+  async writeParametersAndConfirm(
+    writes: Array<{ path: string; value: string | number | boolean }>,
+    timeoutMs = 500,
+  ): Promise<{ ok: true; written: number } | { ok: false; error: string }> {
+    if (writes.length === 0) {
+      return { ok: true, written: 0 };
+    }
+
+    let resolveDone: (() => void) | null = null;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const result = this.writeParameters(writes, () => {
+      resolveDone?.();
+    });
+    if (!result.ok) return result;
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Math.max(50, timeoutMs));
+      timer.unref?.();
+      void donePromise.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    return result;
   }
 
   /**
@@ -1138,7 +1206,7 @@ export class WingTcpClient extends EventEmitter {
         }
         case 'nodeDef': {
           const head = this.inFlightRequests[0];
-          if (head && head.kind === 'def') {
+          if (head && (head.kind === 'def' || head.kind === 'readbackDef')) {
             this.currentDefBatch.push(tok.def);
           } else {
             this.registerNodeDef(tok.def);
@@ -1160,6 +1228,17 @@ export class WingTcpClient extends EventEmitter {
               this.processDefBatch(completed.path, batch);
               this.pumpDefQueue();
             }
+          } else if (completed.kind === 'readbackDef') {
+            const batch = this.currentDefBatch;
+            this.currentDefBatch = [];
+            for (const def of batch) {
+              this.defByHash.set(def.hash, def);
+              if (batch.length === 1 && def.type !== 'node') {
+                this.bindHashPath(def.hash, completed.path);
+              } else {
+                this.registerNodeDef(def);
+              }
+            }
           } else if (completed.kind === 'data') {
             if (completed.syncId === this.syncGeneration) {
               this.inFlightDataCount = Math.max(0, this.inFlightDataCount - 1);
@@ -1168,6 +1247,8 @@ export class WingTcpClient extends EventEmitter {
                 this.finishSync();
               }
             }
+          } else if (completed.kind === 'readback') {
+            completed.onDone?.();
           }
           break;
         }

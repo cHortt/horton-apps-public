@@ -3,7 +3,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  BridgeAuditChange,
   BridgeClientMessage,
+  BridgeControlMode,
   BridgeServerMessage,
   ConsoleBinding,
   LiveBridgeHealth,
@@ -29,11 +31,21 @@ import { MinimalWsServer, type WsClient } from './protocol/wsServer';
 import { AgentAuthManager } from './security/agentAuth';
 import { PinAuthManager, createPinHash } from './security/pinAuth';
 import { AgentReadOnlyService } from './api/agentService';
+import {
+  BridgeWriteService,
+  type Tier1BusSendInput,
+  type Tier1FaderInput,
+  type Tier1MuteInput,
+  type Tier1ProcessingInput,
+  type Tier2ConfirmInput,
+  type Tier2StageInput,
+} from './api/writeService';
 import { handleMcpStreamableHttpRequest } from './api/mcpHandler';
+import { AuditLogStore } from './store/auditLog';
 import { BridgeStore } from './store/bridgeStore';
 import { MockWingServer } from './simulator/mockWingServer';
 
-export const BRIDGE_VERSION = '0.3.0-phase1-mcp-meters';
+export const BRIDGE_VERSION = '0.4.0-phase2-tiered-writes';
 const MAX_RECENT_CHANGES = 60;
 const MAX_ROLLBACK_RECORDS = 20;
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB safety limit for /api/v1 & /mcp POST bodies
@@ -64,6 +76,8 @@ export interface WingBridgeServerOptions {
   agentToken?: string;
   /** Session auto-lock timeout in milliseconds (default 15 minutes) */
   autoLockMs?: number;
+  /** Optional override for Tier 2 confirmToken TTL in milliseconds (default 5 minutes) */
+  confirmTokenTtlMs?: number;
   /** Throttled meter broadcast interval for subscribed WS clients in ms (default 100ms / 10 Hz) */
   meterBroadcastIntervalMs?: number;
   initialBindings?: ConsoleBinding[];
@@ -132,9 +146,11 @@ export class WingBridgeServer {
   private readonly startedAtMs = Date.now();
 
   readonly store: BridgeStore;
+  readonly auditLog: AuditLogStore;
   readonly pinAuth: PinAuthManager;
   readonly agentAuth: AgentAuthManager;
   readonly agentService: AgentReadOnlyService;
+  readonly writeService: BridgeWriteService;
   private readonly wsServer: MinimalWsServer;
   private httpServer: http.Server | null = null;
   private actualPort = 0;
@@ -170,6 +186,10 @@ export class WingBridgeServer {
       initialStaticTargets: options.initialStaticTargets,
     });
 
+    this.auditLog = new AuditLogStore({
+      dataDir: options.dataDir,
+    });
+
     const initialHash =
       options.initialPin && options.initialPin.trim().length >= 4
         ? createPinHash(options.initialPin.trim())
@@ -195,9 +215,41 @@ export class WingBridgeServer {
       },
     });
 
+    this.writeService = new BridgeWriteService({
+      isReadOnlyEnforced: () => this.readOnlyEnforced,
+      getRigDocument: () => this.store.getRig(),
+      getConsoleHandle: (consoleNodeId) => {
+        const rt = this.runtimes.get(consoleNodeId);
+        if (!rt || !rt.client) return undefined;
+        const client = rt.client;
+        return {
+          consoleNodeId,
+          consoleName: rt.status.name ?? rt.binding.expectedName ?? consoleNodeId,
+          state: rt.status.state,
+          isSynced: client.isSynced,
+          isTcpLocked: client.isTcpLocked,
+          getParameterValue: (p) => client.getParameterValue(p),
+          writeParametersAndConfirm: (writes) => client.writeParametersAndConfirm(writes),
+        };
+      },
+      auditLog: this.auditLog,
+      confirmTokenTtlMs: options.confirmTokenTtlMs,
+      onControlModeChanged: (info) => {
+        this.broadcast({ type: 'control_mode', controlMode: info });
+        this.broadcastHealth();
+      },
+      onAuditEntryAppended: (entry) => {
+        this.broadcast({ type: 'audit_entry', entry });
+        this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
+        this.broadcastHealth();
+      },
+    });
+
     this.agentService = new AgentReadOnlyService({
       getBridgeVersion: () => BRIDGE_VERSION,
       getMode: () => this.mode,
+      getControlMode: () => this.writeService.getControlMode(),
+      getControlModeUpdatedAt: () => this.writeService.getControlModeInfo().updatedAt,
       isReadOnlyEnforced: () => this.readOnlyEnforced,
       getUptimeSec: () => Math.floor((Date.now() - this.startedAtMs) / 1000),
       getConnectedWsClients: () => this.wsServer.clientCount,
@@ -220,7 +272,9 @@ export class WingBridgeServer {
     this.wsServer = new MinimalWsServer({
       path: '/ws',
       onConnection: (client) => this.handleWsConnect(client),
-      onMessage: (client, text) => this.handleWsMessage(client, text),
+      onMessage: (client, text) => {
+        void this.handleWsMessage(client, text);
+      },
       onClose: (client) => {
         this.pinAuth.removeClient(client.id);
         this.removeMeterSubscriber(client.id);
@@ -234,9 +288,13 @@ export class WingBridgeServer {
   }
 
   getHealth(): LiveBridgeHealth {
+    const modeInfo = this.writeService.getControlModeInfo();
     return {
       bridgeVersion: BRIDGE_VERSION,
       mode: this.mode,
+      controlMode: modeInfo.mode,
+      controlModeUpdatedAt: modeInfo.updatedAt,
+      controlModeReason: modeInfo.reason,
       readOnlyEnforced: this.readOnlyEnforced,
       pinConfigured: this.pinAuth.isPinConfigured,
       uptimeSec: Math.floor((Date.now() - this.startedAtMs) / 1000),
@@ -247,6 +305,7 @@ export class WingBridgeServer {
       discoveredConsoles: Array.from(this.discoveredBySerial.values()),
       recentChanges: [...this.recentChanges],
       rollbacks: this.rollbacks.map((r) => ({ ...r.record })),
+      auditEntries: this.auditLog.getRecent(60),
     };
   }
 
@@ -413,6 +472,13 @@ export class WingBridgeServer {
 
     if (this.readOnlyEnforced) {
       blockers.push('Bridge was started with --read-only; console writes are disabled.');
+    } else if (this.writeService.getControlMode() !== 'rehearsal') {
+      const m = this.writeService.getControlMode();
+      blockers.push(
+        m === 'service-lock'
+          ? 'Bridge is in Service Lock mode; unlock Service Lock and switch to Rehearsal mode before pushing.'
+          : 'Bridge is in Read-Only mode; switch to Rehearsal mode (PIN-armed) in the TopBar before pushing.',
+      );
     }
 
     if (batches.length === 0) {
@@ -506,21 +572,31 @@ export class WingBridgeServer {
     };
   }
 
-  private executePush(
+  private async executePush(
     clientId: string,
     entries: StagedPatchEntry[],
     confirmations: LivePushConfirmations,
     headampOwnerConsoleId?: string,
     expectedValues?: Record<string, Record<string, WingPrimitiveValue>>,
-  ): {
+  ): Promise<{
     ok: boolean;
     error?: string;
     pushedConsoleIds?: string[];
     totalWrites?: number;
     rollback?: LiveRollbackRecord;
-  } {
+  }> {
     if (this.readOnlyEnforced) {
       return { ok: false, error: 'Bridge is running in strict read-only mode; console writes are disabled.' };
+    }
+    if (this.writeService.getControlMode() !== 'rehearsal') {
+      const m = this.writeService.getControlMode();
+      return {
+        ok: false,
+        error:
+          m === 'service-lock'
+            ? 'Bridge is in Service Lock mode; unlock and switch to Rehearsal mode before pushing.'
+            : 'Bridge is in Read-Only mode; switch to Rehearsal mode before pushing.',
+      };
     }
     if (!this.pinAuth.isArmed(clientId)) {
       return { ok: false, error: 'Session is not armed. Unlock with PIN before pushing live.' };
@@ -550,11 +626,12 @@ export class WingBridgeServer {
       };
     }
 
-    // 1. Capture exact pre-push live values for automatic 1-click rollback before writing anything
+    // 1. Capture exact pre-push live values for automatic 1-click rollback & audit before writing
     const restoreByConsole = new Map<
       string,
       Array<{ path: string; value: string | number | boolean }>
     >();
+    const auditChanges: BridgeAuditChange[] = [];
     let totalRestorableWrites = 0;
 
     for (const plan of preview.consoles) {
@@ -565,6 +642,13 @@ export class WingBridgeServer {
       const restoreList: Array<{ path: string; value: string | number | boolean }> = [];
       for (const w of plan.writes) {
         const cur = rt.client.getParameterValue(w.path);
+        auditChanges.push({
+          consoleNodeId: plan.consoleNodeId,
+          path: w.path,
+          before: cur,
+          after: w.value,
+          summary: w.summary,
+        });
         if (typeof cur === 'string' || typeof cur === 'number' || typeof cur === 'boolean') {
           restoreList.push({ path: w.path, value: cur });
         }
@@ -582,7 +666,7 @@ export class WingBridgeServer {
     for (const plan of preview.consoles) {
       const rt = this.runtimes.get(plan.consoleNodeId);
       if (!rt?.client) continue;
-      const res = rt.client.writeParameters(
+      const res = await rt.client.writeParametersAndConfirm(
         plan.writes.map((w) => ({ path: w.path, value: w.value })),
       );
       if (!res.ok) {
@@ -595,15 +679,16 @@ export class WingBridgeServer {
       totalWrites += res.written;
     }
 
-    // 3. Record rollback snapshot & extend active armed session timeout
+    // 3. Record rollback snapshot & append persistent audit entry
     const summaryParts = entries.slice(0, 3).map((e) => e.summary);
     const summary =
       entries.length > 3
         ? `${summaryParts.join('; ')} (+${entries.length - 3} more)`
         : summaryParts.join('; ') || `${totalWrites} parameter write(s)`;
 
+    const rollbackId = `rb-${Date.now().toString(36)}-${this.rollbackSeq++}`;
     const rollbackRecord: LiveRollbackRecord = {
-      id: `rb-${Date.now().toString(36)}-${this.rollbackSeq++}`,
+      id: rollbackId,
       pushedAt: new Date().toISOString(),
       summary,
       consoleNodeIds: pushedConsoleIds,
@@ -614,6 +699,19 @@ export class WingBridgeServer {
       { record: rollbackRecord, restoreByConsole },
       ...this.rollbacks,
     ].slice(0, MAX_ROLLBACK_RECORDS);
+
+    const auditEntry = this.auditLog.append({
+      actor: 'booth-ui',
+      tier: 2,
+      mode: this.writeService.getControlMode(),
+      action: 'booth.patch_push',
+      reason: summary,
+      consoleNodeId: pushedConsoleIds.length === 1 ? pushedConsoleIds[0] : 'multi',
+      changes: auditChanges,
+      rollbackId,
+    });
+    this.broadcast({ type: 'audit_entry', entry: auditEntry });
+    this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
 
     this.pinAuth.touch(clientId);
     this.broadcastHealth();
@@ -626,48 +724,42 @@ export class WingBridgeServer {
     };
   }
 
-  private executeRollback(
+  private async executeRollback(
     clientId: string,
     rollbackId: string,
-  ): { ok: boolean; error?: string; restoredWrites?: number } {
-    if (this.readOnlyEnforced) {
-      return { ok: false, error: 'Bridge is running in strict read-only mode.' };
-    }
-    if (!this.pinAuth.isArmed(clientId)) {
-      return { ok: false, error: 'Session must be PIN-armed to undo a live push.' };
+    reason?: string,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    restoredWrites?: number;
+    newRollbackId?: string;
+    auditEntry?: import('../src/schema/live').BridgeAuditEntry;
+  }> {
+    const res = await this.writeService.undoAction({
+      rollbackId,
+      reason,
+      actorSource: 'booth-ui',
+      isPinArmed: this.pinAuth.isArmed(clientId),
+    });
+
+    if (!res.ok) {
+      return { ok: false, error: res.error };
     }
 
     const stored = this.rollbacks.find((r) => r.record.id === rollbackId);
-    if (!stored) {
-      return { ok: false, error: `Rollback snapshot "${rollbackId}" was not found.` };
+    if (stored) {
+      stored.record.rolledBackAt = new Date().toISOString();
     }
 
-    for (const consoleNodeId of stored.restoreByConsole.keys()) {
-      const rt = this.runtimes.get(consoleNodeId);
-      if (!rt?.client || rt.status.state !== 'live' || !rt.client.isSynced) {
-        return { ok: false, error: `Cannot rollback: console "${consoleNodeId}" is not live.` };
-      }
-      if (rt.client.isTcpLocked) {
-        return { ok: false, error: `Cannot rollback: console "${consoleNodeId}" has tcplock ON.` };
-      }
-    }
-
-    let restoredWrites = 0;
-    for (const [consoleNodeId, writes] of stored.restoreByConsole.entries()) {
-      const rt = this.runtimes.get(consoleNodeId);
-      if (!rt?.client) continue;
-      const res = rt.client.writeParameters(writes);
-      if (!res.ok) {
-        return { ok: false, error: `Rollback failed on ${consoleNodeId}: ${res.error}` };
-      }
-      restoredWrites += res.written;
-    }
-
-    stored.record.rolledBackAt = new Date().toISOString();
     this.pinAuth.touch(clientId);
     this.broadcastHealth();
 
-    return { ok: true, restoredWrites };
+    return {
+      ok: true,
+      restoredWrites: res.restoredWrites,
+      newRollbackId: res.rollbackId,
+      auditEntry: res.auditEntry,
+    };
   }
 
   private reconcileBindings(): void {
@@ -881,17 +973,19 @@ export class WingBridgeServer {
   }
 
   private handleWsConnect(client: WsClient): void {
+    const auditEntries = this.auditLog.getRecent(60);
     const hello: BridgeServerMessage = {
       type: 'hello',
       health: this.getHealth(),
       rig: this.store.getRig(),
       session: this.pinAuth.getSessionStatus(client.id),
+      auditEntries,
     };
     client.sendJson(hello);
     this.broadcastHealth();
   }
 
-  private handleWsMessage(client: WsClient, rawText: string): void {
+  private async handleWsMessage(client: WsClient, rawText: string): Promise<void> {
     let msg: BridgeClientMessage;
     try {
       msg = JSON.parse(rawText) as BridgeClientMessage;
@@ -998,6 +1092,82 @@ export class WingBridgeServer {
         break;
       }
 
+      case 'set_control_mode': {
+        // Optional inline PIN arming when escalating from an unarmed booth UI session
+        if (msg.pin && !this.pinAuth.isArmed(client.id)) {
+          const armRes = this.pinAuth.arm(client.id, msg.pin);
+          client.sendJson({
+            type: 'arm_status',
+            session: armRes.session,
+            message: armRes.ok ? 'Session PIN-armed.' : armRes.error,
+          } satisfies BridgeServerMessage);
+          if (!armRes.ok) {
+            if (msg.requestId) {
+              client.sendJson({
+                type: 'mode_result',
+                requestId: msg.requestId,
+                ok: false,
+                error: armRes.error,
+                controlMode: this.writeService.getControlModeInfo(),
+              } satisfies BridgeServerMessage);
+            }
+            return;
+          }
+        }
+
+        const modeRes = this.writeService.setControlModeByBoothUi(
+          msg.mode,
+          this.pinAuth.isArmed(client.id),
+          msg.reason,
+        );
+        if (modeRes.ok && this.pinAuth.isArmed(client.id)) {
+          this.pinAuth.touch(client.id);
+        }
+        if (msg.requestId) {
+          client.sendJson({
+            type: 'mode_result',
+            requestId: msg.requestId,
+            ok: modeRes.ok,
+            error: modeRes.error,
+            controlMode: modeRes.controlMode,
+          } satisfies BridgeServerMessage);
+        } else if (!modeRes.ok) {
+          client.sendJson({
+            type: 'error',
+            code: 'MODE_CHANGE_DENIED',
+            message: modeRes.error ?? 'Control mode change denied.',
+          } satisfies BridgeServerMessage);
+        }
+        break;
+      }
+
+      case 'get_audit_history': {
+        client.sendJson({
+          type: 'audit_history',
+          entries: this.auditLog.getRecent(msg.limit ?? 60),
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
+      case 'undo_audit': {
+        const res = await this.executeRollback(client.id, msg.rollbackId, msg.reason);
+        client.sendJson({
+          type: 'undo_result',
+          requestId: msg.requestId,
+          ok: res.ok,
+          error: res.error,
+          rollbackId: res.newRollbackId,
+          revertedRollbackId: msg.rollbackId,
+          restoredWrites: res.restoredWrites,
+          auditEntry: res.auditEntry,
+        } satisfies BridgeServerMessage);
+        client.sendJson({
+          type: 'arm_status',
+          session: this.pinAuth.getSessionStatus(client.id),
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
       case 'preview_push': {
         const preview = this.previewPush(
           msg.entries,
@@ -1013,7 +1183,7 @@ export class WingBridgeServer {
       }
 
       case 'execute_push': {
-        const res = this.executePush(
+        const res = await this.executePush(
           client.id,
           msg.entries,
           msg.confirmations ?? {},
@@ -1037,7 +1207,7 @@ export class WingBridgeServer {
       }
 
       case 'rollback_push': {
-        const res = this.executeRollback(client.id, msg.rollbackId);
+        const res = await this.executeRollback(client.id, msg.rollbackId);
         client.sendJson({
           type: 'rollback_result',
           requestId: msg.requestId,
@@ -1126,7 +1296,7 @@ export class WingBridgeServer {
       return;
     }
 
-    // Authenticated strictly read-only REST API (/api/v1/*) and Streamable HTTP MCP (/mcp)
+    // Authenticated Agent REST API (/api/v1/*) and Streamable HTTP MCP (/mcp)
     const isAgentApi = reqUrl.pathname.startsWith('/api/v1/');
     const isMcp = reqUrl.pathname === '/mcp';
 
@@ -1159,6 +1329,7 @@ export class WingBridgeServer {
           res,
           parsedBody,
           this.agentService,
+          this.writeService,
           BRIDGE_VERSION,
         );
         return;
@@ -1174,8 +1345,9 @@ export class WingBridgeServer {
         `WING Rig LAN Bridge (${BRIDGE_VERSION}) running.\n` +
           `WebSocket: ws://<host>:${this.actualPort}/ws\n` +
           `Health: http://<host>:${this.actualPort}/api/health\n` +
-          `Agent REST API (Bearer auth, read-only): http://<host>:${this.actualPort}/api/v1/health\n` +
-          `MCP Streamable HTTP (Bearer auth, read-only): http://<host>:${this.actualPort}/mcp\n` +
+          `Control Mode: ${this.writeService.getControlMode()} (readOnlyEnforced=${this.readOnlyEnforced})\n` +
+          `Agent REST API (Bearer auth): http://<host>:${this.actualPort}/api/v1/health\n` +
+          `MCP Streamable HTTP (Bearer auth): http://<host>:${this.actualPort}/mcp\n` +
           `Build wing-rig ("npm run build") to serve the web UI directly from this bridge.\n`,
       );
       return;
@@ -1259,8 +1431,16 @@ export class WingBridgeServer {
       let query = reqUrl.searchParams.get('query') ?? '';
       let consoleId = reqUrl.searchParams.get('consoleId') ?? undefined;
       let windowMs: number | undefined;
+      let compact: boolean | undefined;
+      let maxMatches: number | undefined;
+
       const rawWin = reqUrl.searchParams.get('windowMs');
       if (rawWin) windowMs = Number.parseInt(rawWin, 10);
+      const rawCompact = reqUrl.searchParams.get('compact');
+      if (rawCompact === 'false' || rawCompact === '0') compact = false;
+      else if (rawCompact === 'true' || rawCompact === '1') compact = true;
+      const rawMax = reqUrl.searchParams.get('maxMatches');
+      if (rawMax) maxMatches = Number.parseInt(rawMax, 10);
 
       if (method === 'POST') {
         try {
@@ -1269,6 +1449,8 @@ export class WingBridgeServer {
             if (typeof body.query === 'string') query = body.query;
             if (typeof body.consoleId === 'string') consoleId = body.consoleId;
             if (typeof body.windowMs === 'number') windowMs = body.windowMs;
+            if (typeof body.compact === 'boolean') compact = body.compact;
+            if (typeof body.maxMatches === 'number') maxMatches = body.maxMatches;
           }
         } catch (err) {
           this.sendJsonResponse(res, 400, {
@@ -1291,9 +1473,158 @@ export class WingBridgeServer {
         query: query.trim(),
         consoleId,
         windowMs,
+        compact,
+        maxMatches,
       });
       this.sendJsonResponse(res, 200, report);
       return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/mode') {
+      if (method === 'GET') {
+        this.sendJsonResponse(res, 200, {
+          ok: true,
+          ...this.writeService.getControlModeInfo(),
+        });
+        return;
+      }
+      if (method === 'POST') {
+        let body: Record<string, unknown> | undefined;
+        try {
+          body = (await readJsonBody(req)) as Record<string, unknown> | undefined;
+        } catch (err) {
+          this.sendJsonResponse(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Invalid JSON body.',
+          });
+          return;
+        }
+        const targetMode = body?.mode;
+        if (
+          targetMode !== 'read-only' &&
+          targetMode !== 'rehearsal' &&
+          targetMode !== 'service-lock'
+        ) {
+          this.sendJsonResponse(res, 400, {
+            ok: false,
+            error: 'mode must be one of "read-only", "service-lock", or "rehearsal".',
+          });
+          return;
+        }
+        const reason = typeof body?.reason === 'string' ? body.reason : undefined;
+        const result = this.writeService.setControlModeByAgent(
+          targetMode as BridgeControlMode,
+          reason,
+        );
+        this.sendJsonResponse(res, result.status, result);
+        return;
+      }
+      this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use GET or POST.' });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/audit') {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use GET.' });
+        return;
+      }
+      const rawLimit = reqUrl.searchParams.get('limit');
+      const limit = rawLimit ? Number.parseInt(rawLimit, 10) : 50;
+      this.sendJsonResponse(res, 200, {
+        ok: true,
+        entries: this.auditLog.getRecent(Number.isFinite(limit) ? limit : 50),
+      });
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1/undo') {
+      if (method !== 'POST') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use POST.' });
+        return;
+      }
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = (await readJsonBody(req)) as Record<string, unknown> | undefined;
+      } catch (err) {
+        this.sendJsonResponse(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid JSON body.',
+        });
+        return;
+      }
+      const result = await this.writeService.undoAction({
+        rollbackId: typeof body?.rollbackId === 'string' ? body.rollbackId : '',
+        reason: typeof body?.reason === 'string' ? body.reason : undefined,
+        actorSource: 'agent',
+      });
+      this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+      return;
+    }
+
+    if (
+      reqUrl.pathname === '/api/v1/tier1/mute' ||
+      reqUrl.pathname === '/api/v1/tier1/fader' ||
+      reqUrl.pathname === '/api/v1/tier1/send' ||
+      reqUrl.pathname === '/api/v1/tier1/processing' ||
+      reqUrl.pathname === '/api/v1/tier2/stage' ||
+      reqUrl.pathname === '/api/v1/tier2/confirm'
+    ) {
+      if (method !== 'POST') {
+        this.sendJsonResponse(res, 405, { error: 'Method Not Allowed', message: 'Use POST.' });
+        return;
+      }
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = (await readJsonBody(req)) as Record<string, unknown> | undefined;
+      } catch (err) {
+        this.sendJsonResponse(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid JSON body.',
+        });
+        return;
+      }
+      if (!body || typeof body !== 'object') {
+        this.sendJsonResponse(res, 400, {
+          ok: false,
+          error: 'JSON request body is required.',
+        });
+        return;
+      }
+
+      if (reqUrl.pathname === '/api/v1/tier1/mute') {
+        const result = await this.writeService.tier1SetMute(body as unknown as Tier1MuteInput);
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/tier1/fader') {
+        const result = await this.writeService.tier1SetFader(body as unknown as Tier1FaderInput);
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/tier1/send') {
+        const result = await this.writeService.tier1SetBusSend(body as unknown as Tier1BusSendInput);
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/tier1/processing') {
+        const result = await this.writeService.tier1SetProcessing(
+          body as unknown as Tier1ProcessingInput,
+        );
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/tier2/stage') {
+        const result = this.writeService.stageTier2Change(body as unknown as Tier2StageInput);
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
+      if (reqUrl.pathname === '/api/v1/tier2/confirm') {
+        const result = await this.writeService.confirmTier2Change(
+          body as unknown as Tier2ConfirmInput,
+        );
+        this.sendJsonResponse(res, result.ok ? 200 : result.status, result);
+        return;
+      }
     }
 
     this.sendJsonResponse(res, 404, {
@@ -1304,6 +1635,16 @@ export class WingBridgeServer {
 }
 
 export function buildSimulatedFohSnapJson(): string {
+  const defaultStripDsp = {
+    gate: { on: false },
+    dyn: { on: false },
+    preins: { on: false },
+    postins: { on: false },
+    send: {
+      '1': { on: true, lvl: -10, mode: 'POST' },
+      '2': { on: false, lvl: -20, mode: 'POST' },
+    },
+  };
   return JSON.stringify({
     type: 'snapshot.11',
     creator: 'WING Live Simulator',
@@ -1343,6 +1684,7 @@ export function buildSimulatedFohSnapJson(): string {
           col: 9,
           in: { conn: { grp: 'C', in: 1, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
+          ...structuredClone(defaultStripDsp),
         },
         '2': {
           name: 'Snare',
@@ -1352,6 +1694,7 @@ export function buildSimulatedFohSnapJson(): string {
           col: 9,
           in: { conn: { grp: 'C', in: 2, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
+          ...structuredClone(defaultStripDsp),
         },
         '11': {
           name: 'Piano',
@@ -1361,6 +1704,7 @@ export function buildSimulatedFohSnapJson(): string {
           col: 5,
           in: { conn: { grp: 'C', in: 15, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
+          ...structuredClone(defaultStripDsp),
         },
         '12': {
           name: 'Synth',
@@ -1370,6 +1714,7 @@ export function buildSimulatedFohSnapJson(): string {
           col: 6,
           in: { conn: { grp: 'C', in: 17, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
+          ...structuredClone(defaultStripDsp),
         },
         '17': {
           name: 'Lead Vox',
@@ -1379,6 +1724,22 @@ export function buildSimulatedFohSnapJson(): string {
           col: 2,
           in: { conn: { grp: 'C', in: 25, altgrp: 'OFF', altin: 1 } },
           main: { '1': { on: true, lvl: 0 } },
+          ...structuredClone(defaultStripDsp),
+        },
+      },
+      aux: {
+        '1': {
+          name: 'Playback',
+          clink: false,
+          mute: false,
+          fdr: -6,
+          col: 4,
+          in: { conn: { grp: 'OFF', in: 1, altgrp: 'OFF', altin: 1 } },
+          main: { '1': { on: true, lvl: 0 } },
+          send: {
+            '1': { on: false, lvl: -10, mode: 'POST' },
+            '2': { on: false, lvl: -15, mode: 'POST' },
+          },
         },
       },
       bus: {
@@ -1390,6 +1751,13 @@ export function buildSimulatedFohSnapJson(): string {
       },
       mtx: {
         '1': { name: 'Stage Fill', busmono: true, mute: false, fdr: 0, col: 8 },
+      },
+      dca: {
+        '1': { name: 'Band', mute: false, fdr: 0 },
+        '2': { name: 'Vocals', mute: false, fdr: 0 },
+      },
+      mgrp: {
+        '1': { name: 'All Mics', mute: false },
       },
     },
   });
@@ -1499,15 +1867,15 @@ async function runCli(): Promise<void> {
   const started = await bridge.start();
   const displayHost = started.host === '0.0.0.0' ? 'localhost' : started.host;
   console.log(
-    `[wing-bridge] Listening on http://${displayHost}:${started.port} (mode=${simMode ? 'simulator' : 'live'}, readOnlyEnforced=${readOnlyFlag})`,
+    `[wing-bridge] Listening on http://${displayHost}:${started.port} (mode=${simMode ? 'simulator' : 'live'}, controlMode=${bridge.writeService.getControlMode()}, readOnlyEnforced=${readOnlyFlag})`,
   );
   console.log(`[wing-bridge] WebSocket endpoint: ws://${displayHost}:${started.port}/ws`);
   console.log(`[wing-bridge] Health endpoint:    http://${displayHost}:${started.port}/api/health`);
   console.log(
-    `[wing-bridge] Read-only REST API: http://${displayHost}:${started.port}/api/v1/{health,rig,meters,diagnose}`,
+    `[wing-bridge] Agent REST API:     http://${displayHost}:${started.port}/api/v1/{health,rig,meters,diagnose,mode,audit,undo,tier1/*,tier2/*}`,
   );
   console.log(
-    `[wing-bridge] Read-only MCP HTTP: http://${displayHost}:${started.port}/mcp (auth=${bridge.agentAuth.source})`,
+    `[wing-bridge] Agent MCP HTTP:     http://${displayHost}:${started.port}/mcp (auth=${bridge.agentAuth.source})`,
   );
   if (simPin) {
     console.log(`[wing-bridge] Simulator arm PIN:  ${simPin} (offline simulator only)`);
