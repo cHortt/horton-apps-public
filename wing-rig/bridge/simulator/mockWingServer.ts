@@ -36,6 +36,19 @@ export interface MockWingServerOptions {
   udpPort?: number;
   /** Initial $syscfg.tcplock state */
   tcpLocked?: boolean;
+  /**
+   * 0xdd node definition response mode (default: `'shallow'`).
+   * - `'shallow'`: returns only immediate child definitions of the requested node,
+   *   mirroring real Behringer WING firmware 3.1 / 3.1.2.
+   * - `'recursive'`: returns the requested node, its ancestors, and all descendants recursively.
+   */
+  defMode?: 'shallow' | 'recursive';
+  /**
+   * Leaf addressing mode in 0xdc subtree data responses (default: `'hash'`).
+   * - `'hash'`: addresses each leaf with `0xd7 <leafHash>`, mirroring real WING firmware.
+   * - `'path'`: addresses each leaf with spelled-out path tokens (`encodePathTokens`).
+   */
+  dataAddressMode?: 'hash' | 'path';
 }
 
 interface SimClientSession {
@@ -90,6 +103,14 @@ function flagsForValue(val: unknown): number {
   return 0;
 }
 
+function nodeTypeForValue(val: unknown): WingNodeDefinition['type'] {
+  if (val && typeof val === 'object' && !Array.isArray(val)) return 'node';
+  if (typeof val === 'string') return 'string';
+  if (typeof val === 'boolean') return 'int';
+  if (typeof val === 'number') return Number.isInteger(val) ? 'int' : 'linf';
+  return 'unknown';
+}
+
 /**
  * Fixture-backed Mock Behringer WING Console Server.
  *
@@ -104,6 +125,8 @@ export class MockWingServer {
   readonly model: string;
   readonly serial: string;
   readonly firmware: string;
+  readonly defMode: 'shallow' | 'recursive';
+  readonly dataAddressMode: 'hash' | 'path';
   private readonly host: string;
   private readonly requestedTcpPort: number;
   private readonly requestedUdpPort: number;
@@ -114,6 +137,8 @@ export class MockWingServer {
   private readonly sessions = new Set<SimClientSession>();
   private readonly inputSignalOverrides = new Map<string, number>();
   private meterRequestCount = 0;
+  private defRequestCount = 0;
+  private dataRequestCount = 0;
 
   private actualTcpPort = 0;
   private actualUdpPort = 0;
@@ -123,6 +148,8 @@ export class MockWingServer {
     this.model = options.model;
     this.serial = options.serial;
     this.firmware = options.firmware;
+    this.defMode = options.defMode ?? 'shallow';
+    this.dataAddressMode = options.dataAddressMode ?? 'hash';
     this.host = options.host ?? '127.0.0.1';
     this.requestedTcpPort = options.tcpPort ?? 0;
     this.requestedUdpPort = options.udpPort ?? 0;
@@ -135,6 +162,9 @@ export class MockWingServer {
       ...ae,
       $syscfg: {
         tcplock: options.tcpLocked ?? false,
+        consolename: this.name,
+        $firmware: this.firmware,
+        $serial: this.serial,
       },
     };
   }
@@ -157,6 +187,14 @@ export class MockWingServer {
 
   get meterRequestsReceived(): number {
     return this.meterRequestCount;
+  }
+
+  get defRequestsReceived(): number {
+    return this.defRequestCount;
+  }
+
+  get dataRequestsReceived(): number {
+    return this.dataRequestCount;
   }
 
   /**
@@ -586,11 +624,12 @@ export class MockWingServer {
   }
 
   private sendNodeDefs(session: SimClientSession, pathSegments: string[]): void {
+    this.defRequestCount += 1;
     const chunks: Buffer[] = [];
-    // First emit ancestor chain definitions so parent hashes always resolve
     const emittedHashes = new Set<number>();
 
     const emitDefForSegments = (segs: string[], val: unknown) => {
+      if (segs.length === 0 || val === null || val === undefined) return;
       const dotted = segs.join('.');
       const hash = computeDeterministicNodeHash(dotted);
       if (emittedHashes.has(hash)) return;
@@ -609,35 +648,52 @@ export class MockWingServer {
         longName: last,
         flags: flagsForValue(val),
         unit: 0,
-        type: 'node',
+        type: nodeTypeForValue(val),
         readOnly: false,
       };
       chunks.push(encodeNodeDefResponse(def));
     };
 
-    for (let i = 1; i <= pathSegments.length; i += 1) {
-      const prefix = pathSegments.slice(0, i);
-      const val = getNestedNode(this.rootTree, prefix);
-      if (val !== undefined) {
-        emitDefForSegments(prefix, val);
-      }
-    }
-
     const target = getNestedNode(this.rootTree, pathSegments);
-    const walk = (segs: string[], node: unknown) => {
-      if (node === null || node === undefined) return;
-      if (typeof node !== 'object' || Array.isArray(node)) {
-        emitDefForSegments(segs, node);
-        return;
-      }
-      emitDefForSegments(segs, node);
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-        walk([...segs, k], v);
-      }
-    };
 
-    if (target !== undefined) {
-      walk(pathSegments, target);
+    if (this.defMode === 'shallow') {
+      // Mirrors Behringer WING firmware 3.1 / 3.1.2: 0xdd on a container returns ONLY
+      // its immediate child definitions (no ancestors, no self, no recursive descendants).
+      if (target !== undefined && target !== null) {
+        if (typeof target === 'object' && !Array.isArray(target)) {
+          for (const [k, v] of Object.entries(target as Record<string, unknown>)) {
+            if (v === null || v === undefined) continue;
+            emitDefForSegments([...pathSegments, k], v);
+          }
+        } else if (pathSegments.length > 0) {
+          emitDefForSegments(pathSegments, target);
+        }
+      }
+    } else {
+      // Recursive mode: emit ancestor chain, requested node, and every descendant recursively.
+      for (let i = 1; i <= pathSegments.length; i += 1) {
+        const prefix = pathSegments.slice(0, i);
+        const val = getNestedNode(this.rootTree, prefix);
+        if (val !== undefined) {
+          emitDefForSegments(prefix, val);
+        }
+      }
+
+      const walk = (segs: string[], node: unknown) => {
+        if (node === null || node === undefined) return;
+        if (typeof node !== 'object' || Array.isArray(node)) {
+          emitDefForSegments(segs, node);
+          return;
+        }
+        emitDefForSegments(segs, node);
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          walk([...segs, k], v);
+        }
+      };
+
+      if (target !== undefined) {
+        walk(pathSegments, target);
+      }
     }
 
     chunks.push(Buffer.from([0xde]));
@@ -646,6 +702,7 @@ export class MockWingServer {
   }
 
   private sendSubtreeData(session: SimClientSession, pathSegments: string[]): void {
+    this.dataRequestCount += 1;
     const chunks: Buffer[] = [];
     const target = getNestedNode(this.rootTree, pathSegments);
 
@@ -656,7 +713,12 @@ export class MockWingServer {
         typeof node === 'number' ||
         typeof node === 'boolean'
       ) {
-        chunks.push(encodePathTokens(segs.join('.')));
+        const dotted = segs.join('.');
+        if (this.dataAddressMode === 'hash') {
+          chunks.push(encodeNodeHashToken(computeDeterministicNodeHash(dotted)));
+        } else {
+          chunks.push(encodePathTokens(dotted));
+        }
         chunks.push(encodeValueToken(node));
         return;
       }

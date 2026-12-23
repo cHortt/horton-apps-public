@@ -149,12 +149,22 @@ describe('WING LAN Bridge end-to-end integration (Phase 1 & Phase 2)', () => {
     const clientA = await openTestWs(`ws://127.0.0.1:${port}/ws`);
     const clientB = await openTestWs(`ws://127.0.0.1:${port}/ws`);
 
+    expect(sim.defMode).toBe('shallow');
+    expect(sim.dataAddressMode).toBe('hash');
+
     await clientA.waitFor((m) => m.type === 'hello');
-    await clientA.waitFor(
+    const liveHealthMsg = await clientA.waitFor(
       (m) =>
         m.type === 'health' &&
-        m.health.consoles.some((c) => c.consoleNodeId === 'stage-wing' && c.state === 'live'),
+        m.health.consoles.some((c) => c.consoleNodeId === 'stage-wing' && c.state === 'live' && Boolean(c.stats)),
     );
+    if (liveHealthMsg.type === 'health') {
+      const stageStatus = liveHealthMsg.health.consoles.find((c) => c.consoleNodeId === 'stage-wing');
+      expect(stageStatus?.stats?.activeInputs).toBeGreaterThan(0);
+      expect(stageStatus?.stats?.activeOutputs).toBeGreaterThan(0);
+      expect(stageStatus?.stats?.activeChannels).toBeGreaterThan(0);
+      expect(stageStatus?.stats?.namedBuses).toBeGreaterThan(0);
+    }
 
     sim.mutatePath('io.in.A.1.name', 'Kick LIVE');
     sim.mutatePath('io.in.A.1.g', 27.5);

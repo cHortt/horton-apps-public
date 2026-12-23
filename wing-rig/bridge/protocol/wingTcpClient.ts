@@ -34,6 +34,33 @@ export interface WingParamChange {
   timestamp: string;
 }
 
+export interface WingSyncStats {
+  /** Number of 0xdd node-definition requests sent during the sync */
+  defRequestsSent: number;
+  /** Number of 0xdd node-definition responses completed (0xde received) */
+  defResponsesReceived: number;
+  /** Number of unique container (type === 'node') definitions resolved */
+  containerDefsResolved: number;
+  /** Number of unique leaf (non-container) parameter definitions resolved */
+  leafDefsResolved: number;
+  /** Number of container nodes skipped by subtree pruning or depth bounds */
+  prunedContainers: number;
+  /** True if the def walk hit maxDefRequests before exhausting the queue */
+  defWalkTruncated: boolean;
+  /** Number of 0xdc subtree data requests sent during the sync */
+  dataRequestsSent: number;
+  /** Number of 0xdc subtree data responses completed (0xde received) */
+  dataResponsesReceived: number;
+  /** Number of incoming sync data values whose address resolved to a known path */
+  matchedDataValues: number;
+  /** Number of incoming sync data values dropped due to an unknown node hash */
+  unmatchedDataValues: number;
+  /** Sync duration in milliseconds once complete (or elapsed ms while syncing) */
+  durationMs: number;
+  /** Observed firmware 0xdd definition behavior */
+  defModeObserved: 'shallow' | 'recursive' | 'unknown';
+}
+
 export interface WingTcpClientOptions {
   host: string;
   port?: number;
@@ -51,6 +78,17 @@ export interface WingTcpClientOptions {
   meterIntervalMs?: number;
   /** Rolling ring buffer retention window in ms (default 2000ms) */
   meterRetentionMs?: number;
+  /** Max concurrent in-flight 0xdd definition requests during pipelined walk (default: 32) */
+  defWalkConcurrency?: number;
+  /** Hard upper bound on 0xdd definition requests per sync to guarantee termination (default: 10000) */
+  maxDefRequests?: number;
+  /** Hard upper bound on container path depth during 0xdd walk (default: 8) */
+  maxDefDepth?: number;
+  /**
+   * When true (default), prunes DSP-heavy containers unused by wingSnapParser, diagnostics,
+   * and patch compiler (EQ, dynamics sidechains, matrix sends, bus/main/mtx sub-containers).
+   */
+  pruneUnusedContainers?: boolean;
 }
 
 /**
@@ -71,6 +109,42 @@ export const TRACKED_WING_SUBTREES = [
   '$syscfg.tcplock',
 ] as const;
 
+/**
+ * Root container paths seeded at the start of the 0xdd definition walk.
+ * `$syscfg` is queried first (instead of leaf `$syscfg.tcplock`) so shallow firmware
+ * (Behringer WING firmware 3.1 / 3.1.2) returns `tcplock` as an immediate child before
+ * keepalive heartbeats can fire.
+ */
+const DEF_WALK_ROOTS = [
+  '$syscfg',
+  'io.in',
+  'io.out',
+  'ch',
+  'aux',
+  'bus',
+  'main',
+  'mtx',
+  'dca',
+  'mgrp',
+  'cfg.mon',
+] as const;
+
+const DEFAULT_DEF_WALK_CONCURRENCY = 32;
+const DEFAULT_MAX_DEF_REQUESTS = 10_000;
+const DEFAULT_MAX_DEF_DEPTH = 8;
+
+const STRIP_TRACKED_CHILD_CONTAINERS = new Set([
+  'in',
+  'flt',
+  'gate',
+  'dyn',
+  'preins',
+  'postins',
+  'send',
+  'main',
+]);
+const FLAT_BANK_ROOTS = new Set(['bus', 'main', 'mtx', 'dca', 'mgrp']);
+
 const BOOLEAN_LEAF_KEYS = new Set(['vph', 'pol', 'mute', 'clink', 'on', 'busmono', 'tcplock', 'lc', 'inv']);
 const MAX_RING_SAMPLES_PER_KEY = 48;
 
@@ -80,6 +154,93 @@ interface TimedMeterSample {
   inputDb: number;
   preFaderDb: number;
   postFaderDb: number;
+}
+
+type InFlightAudioRequest =
+  | { kind: 'def'; path: string; syncId: number }
+  | { kind: 'data'; path: string; syncId: number }
+  | { kind: 'keepalive'; path: string }
+  | { kind: 'readback'; path: string };
+
+type SyncPhase = 'idle' | 'defs' | 'data' | 'live' | 'error';
+
+function createEmptySyncStats(): WingSyncStats {
+  return {
+    defRequestsSent: 0,
+    defResponsesReceived: 0,
+    containerDefsResolved: 0,
+    leafDefsResolved: 0,
+    prunedContainers: 0,
+    defWalkTruncated: false,
+    dataRequestsSent: 0,
+    dataResponsesReceived: 0,
+    matchedDataValues: 0,
+    unmatchedDataValues: 0,
+    durationMs: 0,
+    defModeObserved: 'unknown',
+  };
+}
+
+function getDefSegment(def: WingNodeDefinition): string {
+  if (def.index > 0 && (!def.name || def.name === `#${def.index}`)) {
+    return String(def.index);
+  }
+  return def.name || (def.index > 0 ? String(def.index) : '');
+}
+
+/**
+ * Returns true if the given container dotted path should be expanded with a `0xdd`
+ * definition request during pruned sync. Keeps every path consumed by `wingSnapParser`,
+ * `diagnostics`, and `wingPatchCompiler` while skipping unused DSP-heavy containers.
+ */
+export function shouldWalkContainerPath(dottedPath: string): boolean {
+  const parts = dottedPath.split('.').filter(Boolean);
+  if (parts.length === 0) return false;
+
+  const root = parts[0];
+
+  // Query only $syscfg itself to resolve direct children (tcplock, consolename, etc.)
+  if (root === '$syscfg') {
+    return parts.length === 1;
+  }
+
+  // io.in / io.out -> io.in.<GRP> -> io.in.<GRP>.<N> (all needed leaves live under <N>)
+  if (root === 'io' && (parts[1] === 'in' || parts[1] === 'out')) {
+    if (parts.length <= 3) return true;
+    if (parts.length === 4) return /^\d+$/.test(parts[3]);
+    return false;
+  }
+
+  // ch / aux -> ch.<N> -> tracked strip sub-containers -> conn/set/numeric sends
+  if (root === 'ch' || root === 'aux') {
+    if (parts.length === 1) return true;
+    if (parts.length === 2) return /^\d+$/.test(parts[1]);
+    const sub = parts[2];
+    if (parts.length === 3) {
+      return STRIP_TRACKED_CHILD_CONTAINERS.has(sub);
+    }
+    if (parts.length === 4) {
+      if (sub === 'in') return parts[3] === 'conn' || parts[3] === 'set';
+      if (sub === 'send' || sub === 'main') return /^\d+$/.test(parts[3]);
+    }
+    return false;
+  }
+
+  // bus / main / mtx / dca / mgrp -> <bank>.<N> (all needed fields are direct leaves)
+  if (FLAT_BANK_ROOTS.has(root)) {
+    if (parts.length === 1) return true;
+    if (parts.length === 2) return /^\d+$/.test(parts[1]);
+    return false;
+  }
+
+  // cfg.mon -> cfg.mon.<N> (direct leaf `src`; skip dly/eq)
+  if (root === 'cfg' && parts[1] === 'mon') {
+    if (parts.length === 2) return true;
+    if (parts.length === 3) return /^\d+$/.test(parts[2]);
+    return false;
+  }
+
+  return false;
 }
 
 function roundDb(db: number): number {
@@ -186,6 +347,10 @@ export class WingTcpClient extends EventEmitter {
   private readonly snapshotDebounceMs: number;
   private meterIntervalMs: number;
   private readonly meterRetentionMs: number;
+  private readonly defWalkConcurrency: number;
+  private readonly maxDefRequests: number;
+  private readonly maxDefDepth: number;
+  private readonly pruneUnusedContainers: boolean;
 
   private socket: net.Socket | null = null;
   private readonly tx = new WingTransportEncoder();
@@ -209,10 +374,27 @@ export class WingTcpClient extends EventEmitter {
   private readonly meterRing = new Map<string, TimedMeterSample[]>();
   private readonly meterMeta = new Map<string, { kind: WingMeterSample['kind']; index: number }>();
 
-  private pendingSyncEndMarkers = 0;
+  private syncGeneration = 0;
+  private syncPhase: SyncPhase = 'idle';
+  private syncStartedAtMs = 0;
+  private syncStats: WingSyncStats = createEmptySyncStats();
+  private readonly syncDataCountsBySubtree = new Map<string, { matched: number; unmatched: number }>();
+
+  private readonly inFlightRequests: InFlightAudioRequest[] = [];
+  private inFlightDefCount = 0;
+  private inFlightDataCount = 0;
+  private readonly pendingDefQueue: string[] = [];
+  private readonly queuedDefPaths = new Set<string>();
+  private readonly exploredContainerPaths = new Set<string>();
+  private readonly exploredContainerHashes = new Set<number>();
+  private readonly countedDefHashes = new Set<number>();
+  private currentDefBatch: WingNodeDefinition[] = [];
+
   private currentPath: string[] = [];
+  private lastAddressUnresolved = false;
   private readonly defByHash = new Map<number, WingNodeDefinition>();
   private readonly hashToPath = new Map<number, string>();
+  private readonly pathToHash = new Map<string, number>();
 
   private aeData: Record<string, unknown> = {};
   private tcpLocked = false;
@@ -234,6 +416,16 @@ export class WingTcpClient extends EventEmitter {
     this.snapshotDebounceMs = options.snapshotDebounceMs ?? 80;
     this.meterIntervalMs = Math.max(50, Math.min(1000, options.meterIntervalMs ?? 100));
     this.meterRetentionMs = Math.max(500, options.meterRetentionMs ?? 2000);
+    this.defWalkConcurrency = Math.max(
+      1,
+      Math.min(128, Math.round(options.defWalkConcurrency ?? DEFAULT_DEF_WALK_CONCURRENCY)),
+    );
+    this.maxDefRequests = Math.max(
+      1,
+      Math.round(options.maxDefRequests ?? DEFAULT_MAX_DEF_REQUESTS),
+    );
+    this.maxDefDepth = Math.max(1, Math.round(options.maxDefDepth ?? DEFAULT_MAX_DEF_DEPTH));
+    this.pruneUnusedContainers = options.pruneUnusedContainers !== false;
   }
 
   get isConnected(): boolean {
@@ -250,6 +442,34 @@ export class WingTcpClient extends EventEmitter {
 
   get isMeterStreaming(): boolean {
     return this.meterStreamingEnabled;
+  }
+
+  /**
+   * Returns a snapshot of sync and hash-resolution diagnostics for the current/most recent sync.
+   */
+  getSyncStats(): Readonly<WingSyncStats> {
+    const durationMs =
+      this.syncPhase === 'defs' || this.syncPhase === 'data'
+        ? Math.max(0, Date.now() - this.syncStartedAtMs)
+        : this.syncStats.durationMs;
+    return {
+      ...this.syncStats,
+      durationMs,
+    };
+  }
+
+  /**
+   * Returns the resolved dotted path for a firmware node hash, if discovered.
+   */
+  getResolvedPath(hash: number): string | undefined {
+    return this.hashToPath.get(hash);
+  }
+
+  /**
+   * Returns the resolved firmware node hash for a dotted path, if discovered.
+   */
+  getResolvedHash(dottedPath: string): number | undefined {
+    return this.pathToHash.get(dottedPath);
   }
 
   /**
@@ -486,7 +706,11 @@ export class WingTcpClient extends EventEmitter {
       frames.push(encodeDataRequest(w.path));
     }
 
-    this.sendAudioEnginePayload(Buffer.concat(frames));
+    if (this.sendAudioEnginePayload(Buffer.concat(frames))) {
+      for (const w of writes) {
+        this.inFlightRequests.push({ kind: 'readback', path: w.path });
+      }
+    }
     return { ok: true, written: writes.length };
   }
 
@@ -520,27 +744,55 @@ export class WingTcpClient extends EventEmitter {
     }
     this.connected = false;
     this.synced = false;
+    this.syncPhase = 'idle';
+    this.inFlightRequests.length = 0;
+    this.inFlightDefCount = 0;
+    this.inFlightDataCount = 0;
+    this.pendingDefQueue.length = 0;
+    this.currentDefBatch = [];
     this.meterRing.clear();
   }
 
   /**
    * Triggers a fresh read-only sync of all tracked subtrees from the connected desk.
+   *
+   * Two-phase sync:
+   * 1. Pipelined BFS `0xdd` definition walk (works identically on shallow Behringer WING
+   *    firmware 3.1 / 3.1.2 and recursive firmware) until all needed leaf hashes are known.
+   * 2. `0xdc` subtree data fetch once leaf hashes are registered, ensuring zero dropped
+   *    `0xd7 <leafHash>` values.
    */
   requestFullSync(): void {
-    if (!this.socket || !this.connected) return;
+    if (!this.socket || !this.connected || this.socket.destroyed) return;
+    this.syncGeneration += 1;
     this.synced = false;
-    this.emit('state', 'syncing');
+    this.syncPhase = 'defs';
+    this.syncStartedAtMs = Date.now();
+    this.syncStats = createEmptySyncStats();
+    this.syncDataCountsBySubtree.clear();
 
-    // Request node definitions first so hashes are resolved, then subtree values.
-    const frames: Buffer[] = [];
-    this.pendingSyncEndMarkers = TRACKED_WING_SUBTREES.length * 2;
-    for (const subtree of TRACKED_WING_SUBTREES) {
-      frames.push(encodeDefRequest(subtree));
+    this.inFlightDefCount = 0;
+    this.inFlightDataCount = 0;
+    this.pendingDefQueue.length = 0;
+    this.queuedDefPaths.clear();
+    this.exploredContainerPaths.clear();
+    this.exploredContainerHashes.clear();
+    this.countedDefHashes.clear();
+    this.currentDefBatch = [];
+
+    this.defByHash.clear();
+    this.hashToPath.clear();
+    this.pathToHash.clear();
+    this.currentPath = [];
+    this.lastAddressUnresolved = false;
+
+    for (const root of DEF_WALK_ROOTS) {
+      this.queuedDefPaths.add(root);
+      this.pendingDefQueue.push(root);
     }
-    for (const subtree of TRACKED_WING_SUBTREES) {
-      frames.push(encodeDataRequest(subtree));
-    }
-    this.sendAudioEnginePayload(Buffer.concat(frames));
+
+    this.emit('state', 'syncing');
+    this.pumpDefQueue();
   }
 
   private connectNow(): void {
@@ -552,6 +804,13 @@ export class WingTcpClient extends EventEmitter {
     this.streamDecoder.reset();
     this.meterDecoder.reset();
     this.currentPath = [];
+    this.lastAddressUnresolved = false;
+    this.inFlightRequests.length = 0;
+    this.inFlightDefCount = 0;
+    this.inFlightDataCount = 0;
+    this.pendingDefQueue.length = 0;
+    this.currentDefBatch = [];
+    this.syncPhase = 'idle';
     this.connected = false;
     this.synced = false;
     this.emit('state', 'connecting');
@@ -595,6 +854,12 @@ export class WingTcpClient extends EventEmitter {
     socket.on('close', () => {
       this.connected = false;
       this.synced = false;
+      this.syncPhase = 'idle';
+      this.inFlightRequests.length = 0;
+      this.inFlightDefCount = 0;
+      this.inFlightDataCount = 0;
+      this.pendingDefQueue.length = 0;
+      this.currentDefBatch = [];
       this.clearTimers();
       this.socket = null;
       if (!this.stopped) {
@@ -604,10 +869,11 @@ export class WingTcpClient extends EventEmitter {
     });
   }
 
-  private sendAudioEnginePayload(payload: Buffer): void {
-    if (!this.socket || this.socket.destroyed) return;
+  private sendAudioEnginePayload(payload: Buffer): boolean {
+    if (!this.socket || this.socket.destroyed) return false;
     const wire = this.tx.encode(WING_CH_AUDIO_ENGINE, payload);
     this.socket.write(wire);
+    return true;
   }
 
   private ensureMeterPollTimer(): void {
@@ -657,9 +923,11 @@ export class WingTcpClient extends EventEmitter {
   private startKeepalive(): void {
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
     this.keepaliveTimer = setInterval(() => {
-      if (!this.socket || !this.connected) return;
+      if (!this.socket || !this.connected || this.socket.destroyed) return;
       // Read-only heartbeat keeps the 10-second WING TCP session alive and refreshes tcplock
-      this.sendAudioEnginePayload(encodeDataRequest('$syscfg.tcplock'));
+      if (this.sendAudioEnginePayload(encodeDataRequest('$syscfg.tcplock'))) {
+        this.inFlightRequests.push({ kind: 'keepalive', path: '$syscfg.tcplock' });
+      }
     }, this.keepaliveIntervalMs);
     this.keepaliveTimer.unref?.();
   }
@@ -696,6 +964,146 @@ export class WingTcpClient extends EventEmitter {
     }
   }
 
+  private pumpDefQueue(): void {
+    if (this.syncPhase !== 'defs' || !this.socket || !this.connected || this.socket.destroyed) {
+      return;
+    }
+
+    const frames: Buffer[] = [];
+    const sentPaths: string[] = [];
+
+    while (
+      this.pendingDefQueue.length > 0 &&
+      this.inFlightDefCount < this.defWalkConcurrency
+    ) {
+      if (this.syncStats.defRequestsSent >= this.maxDefRequests) {
+        this.syncStats.defWalkTruncated = true;
+        this.pendingDefQueue.length = 0;
+        break;
+      }
+      const nextPath = this.pendingDefQueue.shift()!;
+      frames.push(encodeDefRequest(nextPath));
+      sentPaths.push(nextPath);
+      this.inFlightDefCount += 1;
+      this.syncStats.defRequestsSent += 1;
+    }
+
+    if (frames.length > 0) {
+      if (this.sendAudioEnginePayload(Buffer.concat(frames))) {
+        for (const p of sentPaths) {
+          this.inFlightRequests.push({
+            kind: 'def',
+            path: p,
+            syncId: this.syncGeneration,
+          });
+        }
+      } else {
+        this.inFlightDefCount = Math.max(0, this.inFlightDefCount - sentPaths.length);
+        return;
+      }
+    }
+
+    if (this.pendingDefQueue.length === 0 && this.inFlightDefCount === 0) {
+      this.startDataSyncPhase();
+    }
+  }
+
+  private startDataSyncPhase(): void {
+    if (this.syncPhase !== 'defs' || !this.socket || !this.connected || this.socket.destroyed) {
+      return;
+    }
+    this.syncPhase = 'data';
+
+    const frames: Buffer[] = [];
+    for (const subtree of TRACKED_WING_SUBTREES) {
+      frames.push(encodeDataRequest(subtree));
+    }
+
+    if (frames.length === 0) {
+      this.finishSync();
+      return;
+    }
+
+    if (this.sendAudioEnginePayload(Buffer.concat(frames))) {
+      for (const subtree of TRACKED_WING_SUBTREES) {
+        this.inFlightRequests.push({
+          kind: 'data',
+          path: subtree,
+          syncId: this.syncGeneration,
+        });
+        this.inFlightDataCount += 1;
+        this.syncStats.dataRequestsSent += 1;
+      }
+    }
+  }
+
+  private finishSync(): void {
+    if (this.syncPhase !== 'data') return;
+    this.syncStats.durationMs = Math.max(0, Date.now() - this.syncStartedAtMs);
+
+    const matched = this.syncStats.matchedDataValues;
+    const unmatched = this.syncStats.unmatchedDataValues;
+    const totalSyncValues = matched + unmatched;
+
+    const ioInCounts = this.syncDataCountsBySubtree.get('io.in');
+    const ioOutCounts = this.syncDataCountsBySubtree.get('io.out');
+    const ioInMostlyUnmatched =
+      ioInCounts !== undefined &&
+      ioInCounts.matched + ioInCounts.unmatched > 0 &&
+      ioInCounts.unmatched > ioInCounts.matched;
+    const ioOutMostlyUnmatched =
+      ioOutCounts !== undefined &&
+      ioOutCounts.matched + ioOutCounts.unmatched > 0 &&
+      ioOutCounts.unmatched > ioOutCounts.matched;
+    const unprunedMostlyUnmatched =
+      this.syncStats.prunedContainers === 0 &&
+      totalSyncValues > 0 &&
+      unmatched > matched;
+    const almostAllUnmatched =
+      totalSyncValues > 0 &&
+      (matched === 0 || (totalSyncValues >= 10 && matched / totalSyncValues < 0.15));
+
+    if (
+      almostAllUnmatched ||
+      unprunedMostlyUnmatched ||
+      ioInMostlyUnmatched ||
+      ioOutMostlyUnmatched
+    ) {
+      this.syncPhase = 'error';
+      this.synced = false;
+      this.emit('state', 'error');
+      this.emit(
+        'error',
+        new Error(
+          `WING sync failed: ${unmatched} of ${totalSyncValues} incoming data values had unknown node hashes (matched=${matched}, defReqs=${this.syncStats.defRequestsSent}, containers=${this.syncStats.containerDefsResolved}, leaves=${this.syncStats.leafDefsResolved}, mode=${this.syncStats.defModeObserved}).`,
+        ),
+      );
+      return;
+    }
+
+    this.syncPhase = 'live';
+    this.synced = true;
+    this.emit('state', 'live');
+    this.emit('snapshot', this.toSyntheticSnapJson());
+    if (this.meterStreamingEnabled) {
+      this.ensureMeterPollTimer();
+      this.sendMeterRequestNow();
+    }
+  }
+
+  private recordSubtreeDataCount(subtree: string, matched: boolean): void {
+    let counts = this.syncDataCountsBySubtree.get(subtree);
+    if (!counts) {
+      counts = { matched: 0, unmatched: 0 };
+      this.syncDataCountsBySubtree.set(subtree, counts);
+    }
+    if (matched) {
+      counts.matched += 1;
+    } else {
+      counts.unmatched += 1;
+    }
+  }
+
   private handleTokens(tokens: WingStreamToken[]): void {
     let mutatedLive = false;
 
@@ -703,47 +1111,89 @@ export class WingTcpClient extends EventEmitter {
       switch (tok.kind) {
         case 'root':
           this.currentPath = [];
+          this.lastAddressUnresolved = false;
           break;
         case 'up':
           if (this.currentPath.length > 0) this.currentPath.pop();
+          this.lastAddressUnresolved = false;
           break;
         case 'nodeName':
           this.currentPath.push(tok.name);
+          this.lastAddressUnresolved = false;
           break;
         case 'nodeIndex':
           this.currentPath.push(String(tok.index));
+          this.lastAddressUnresolved = false;
           break;
         case 'nodeHash': {
           const resolved = this.resolvePathFromHash(tok.hash);
           if (resolved) {
             this.currentPath = resolved.split('.');
+            this.lastAddressUnresolved = false;
           } else {
             this.currentPath = [];
+            this.lastAddressUnresolved = true;
           }
           break;
         }
-        case 'nodeDef':
-          this.registerNodeDef(tok.def);
+        case 'nodeDef': {
+          const head = this.inFlightRequests[0];
+          if (head && head.kind === 'def') {
+            this.currentDefBatch.push(tok.def);
+          } else {
+            this.registerNodeDef(tok.def);
+          }
           break;
-        case 'endReq':
-          if (this.pendingSyncEndMarkers > 0) {
-            this.pendingSyncEndMarkers -= 1;
-            if (this.pendingSyncEndMarkers === 0) {
-              this.synced = true;
-              this.emit('state', 'live');
-              this.emit('snapshot', this.toSyntheticSnapJson());
-              if (this.meterStreamingEnabled) {
-                this.ensureMeterPollTimer();
-                this.sendMeterRequestNow();
+        }
+        case 'endReq': {
+          this.currentPath = [];
+          this.lastAddressUnresolved = false;
+          const completed = this.inFlightRequests.shift();
+          if (!completed) break;
+
+          if (completed.kind === 'def') {
+            const batch = this.currentDefBatch;
+            this.currentDefBatch = [];
+            if (completed.syncId === this.syncGeneration) {
+              this.inFlightDefCount = Math.max(0, this.inFlightDefCount - 1);
+              this.syncStats.defResponsesReceived += 1;
+              this.processDefBatch(completed.path, batch);
+              this.pumpDefQueue();
+            }
+          } else if (completed.kind === 'data') {
+            if (completed.syncId === this.syncGeneration) {
+              this.inFlightDataCount = Math.max(0, this.inFlightDataCount - 1);
+              this.syncStats.dataResponsesReceived += 1;
+              if (this.syncPhase === 'data' && this.inFlightDataCount === 0) {
+                this.finishSync();
               }
             }
           }
           break;
+        }
         case 'int':
         case 'float':
         case 'rawFloat':
         case 'string': {
-          if (this.currentPath.length === 0) break;
+          const head = this.inFlightRequests[0];
+          const isSyncData =
+            this.syncPhase === 'data' &&
+            head?.kind === 'data' &&
+            head.syncId === this.syncGeneration;
+
+          if (this.currentPath.length === 0) {
+            if (isSyncData && this.lastAddressUnresolved) {
+              this.syncStats.unmatchedDataValues += 1;
+              this.recordSubtreeDataCount(head.path, false);
+            }
+            break;
+          }
+
+          if (isSyncData) {
+            this.syncStats.matchedDataValues += 1;
+            this.recordSubtreeDataCount(head.path, true);
+          }
+
           const dottedPath = this.currentPath.join('.');
           const value = coerceLeafValue(dottedPath, tok.value);
           const changed = this.applyIncomingValue(dottedPath, value);
@@ -762,21 +1212,178 @@ export class WingTcpClient extends EventEmitter {
     }
   }
 
-  private registerNodeDef(def: WingNodeDefinition): void {
+  private bindHashPath(hash: number, dottedPath: string): void {
+    if (hash === 0 || !dottedPath) return;
+    this.hashToPath.set(hash, dottedPath);
+    this.pathToHash.set(dottedPath, hash);
+  }
+
+  private processDefBatch(reqPath: string, batch: WingNodeDefinition[]): void {
+    this.exploredContainerPaths.add(reqPath);
+    const existingReqHash = this.pathToHash.get(reqPath);
+    if (existingReqHash !== undefined) {
+      this.exploredContainerHashes.add(existingReqHash);
+    }
+
+    if (batch.length === 0) return;
+
+    const batchByHash = new Map<number, WingNodeDefinition>();
+    const parentsWithChildrenInBatch = new Set<number>();
+    for (const def of batch) {
+      this.defByHash.set(def.hash, def);
+      batchByHash.set(def.hash, def);
+      if (def.parentHash !== 0) {
+        parentsWithChildrenInBatch.add(def.parentHash);
+      }
+    }
+
+    // Anchor unknown parentHash(es) to reqPath when firmware omits ancestors (shallow 0xdd mode).
+    const unanchoredDefs = batch.filter(
+      (d) =>
+        d.parentHash !== 0 &&
+        !this.resolvePathFromHash(d.parentHash) &&
+        (!batchByHash.has(d.parentHash) || d.parentHash === d.hash),
+    );
+
+    if (unanchoredDefs.length > 0) {
+      const reqParts = reqPath.split('.').filter(Boolean);
+      const reqLastSeg = reqParts[reqParts.length - 1] ?? '';
+      const reqParentPath = reqParts.length > 1 ? reqParts.slice(0, -1).join('.') : '';
+
+      // Firmware returned reqPath's own container def + its children without ancestors.
+      const selfContainerCandidate =
+        unanchoredDefs.length === 1 &&
+        parentsWithChildrenInBatch.has(unanchoredDefs[0].hash) &&
+        getDefSegment(unanchoredDefs[0]) === reqLastSeg
+          ? unanchoredDefs[0]
+          : undefined;
+
+      // Firmware returned a single leaf's own def in response to a direct leaf def request.
+      const singleLeafSelfCandidate =
+        !selfContainerCandidate &&
+        batch.length === 1 &&
+        unanchoredDefs.length === 1 &&
+        unanchoredDefs[0].type !== 'node' &&
+        getDefSegment(unanchoredDefs[0]) === reqLastSeg
+          ? unanchoredDefs[0]
+          : undefined;
+
+      if (selfContainerCandidate) {
+        this.bindHashPath(selfContainerCandidate.hash, reqPath);
+        if (reqParentPath) {
+          this.bindHashPath(selfContainerCandidate.parentHash, reqParentPath);
+        }
+      } else if (singleLeafSelfCandidate) {
+        this.bindHashPath(singleLeafSelfCandidate.hash, reqPath);
+        if (reqParentPath) {
+          this.bindHashPath(singleLeafSelfCandidate.parentHash, reqParentPath);
+        }
+      } else {
+        // Shallow Behringer WING firmware 3.1 / 3.1.2: immediate children share parentHash = hash(reqPath).
+        this.bindHashPath(unanchoredDefs[0].parentHash, reqPath);
+      }
+    }
+
+    const reqHash = this.pathToHash.get(reqPath);
+    if (reqHash !== undefined) {
+      this.exploredContainerHashes.add(reqHash);
+    }
+
+    const resolvedEntries: Array<{ def: WingNodeDefinition; path: string }> = [];
+    let sawDeepDescendant = false;
+
+    for (const def of batch) {
+      const fullPath = this.registerNodeDef(def);
+      if (!fullPath) continue;
+      resolvedEntries.push({ def, path: fullPath });
+      if (!this.countedDefHashes.has(def.hash)) {
+        this.countedDefHashes.add(def.hash);
+        if (def.type === 'node') {
+          this.syncStats.containerDefsResolved += 1;
+        } else {
+          this.syncStats.leafDefsResolved += 1;
+        }
+      }
+      if (
+        fullPath.startsWith(`${reqPath}.`) &&
+        fullPath.slice(reqPath.length + 1).includes('.')
+      ) {
+        sawDeepDescendant = true;
+      }
+    }
+
+    if (sawDeepDescendant) {
+      this.syncStats.defModeObserved = 'recursive';
+    } else if (resolvedEntries.length > 0 && this.syncStats.defModeObserved === 'unknown') {
+      this.syncStats.defModeObserved = 'shallow';
+    }
+
+    for (const { def, path: fullPath } of resolvedEntries) {
+      if (def.type !== 'node') continue;
+
+      // Already expanded within this batch (recursive firmware) — do not re-request.
+      if (parentsWithChildrenInBatch.has(def.hash)) {
+        this.exploredContainerHashes.add(def.hash);
+        this.exploredContainerPaths.add(fullPath);
+        continue;
+      }
+
+      // Only recurse strictly inside the requested subtree (skip ancestors).
+      if (!fullPath.startsWith(`${reqPath}.`)) {
+        continue;
+      }
+
+      // Recursive responses already delivered all descendants; skip empty leaf-less containers.
+      if (sawDeepDescendant) {
+        this.exploredContainerHashes.add(def.hash);
+        this.exploredContainerPaths.add(fullPath);
+        continue;
+      }
+
+      if (
+        this.exploredContainerHashes.has(def.hash) ||
+        this.exploredContainerPaths.has(fullPath) ||
+        this.queuedDefPaths.has(fullPath)
+      ) {
+        continue;
+      }
+
+      const depth = fullPath.split('.').length;
+      if (depth > this.maxDefDepth) {
+        this.syncStats.prunedContainers += 1;
+        continue;
+      }
+
+      if (this.pruneUnusedContainers && !shouldWalkContainerPath(fullPath)) {
+        this.syncStats.prunedContainers += 1;
+        continue;
+      }
+
+      this.queuedDefPaths.add(fullPath);
+      this.pendingDefQueue.push(fullPath);
+    }
+  }
+
+  private registerNodeDef(def: WingNodeDefinition): string | undefined {
     this.defByHash.set(def.hash, def);
-    // Reconstruct dotted path via parent chain if known
-    const segment = def.name || (def.index > 0 ? String(def.index) : '');
-    if (!segment) return;
+    const alreadyKnown = this.hashToPath.get(def.hash);
+    if (alreadyKnown) return alreadyKnown;
+
+    const segment = getDefSegment(def);
+    if (!segment) return undefined;
 
     if (def.parentHash === 0) {
-      this.hashToPath.set(def.hash, segment);
-      return;
+      this.bindHashPath(def.hash, segment);
+      return segment;
     }
 
     const parentPath = this.resolvePathFromHash(def.parentHash);
     if (parentPath) {
-      this.hashToPath.set(def.hash, `${parentPath}.${segment}`);
+      const full = `${parentPath}.${segment}`;
+      this.bindHashPath(def.hash, full);
+      return full;
     }
+    return undefined;
   }
 
   private resolvePathFromHash(hash: number): string | undefined {
@@ -792,19 +1399,19 @@ export class WingTcpClient extends EventEmitter {
       if (cachedAncestor) {
         chain.unshift(cachedAncestor);
         const full = chain.join('.');
-        this.hashToPath.set(hash, full);
+        this.bindHashPath(hash, full);
         return full;
       }
       const def = this.defByHash.get(curHash);
       if (!def) return undefined;
-      const seg = def.name || (def.index > 0 ? String(def.index) : '');
+      const seg = getDefSegment(def);
       if (seg) chain.unshift(seg);
       curHash = def.parentHash;
     }
 
-    if (chain.length === 0) return undefined;
+    if (curHash !== 0 || chain.length === 0) return undefined;
     const full = chain.join('.');
-    this.hashToPath.set(hash, full);
+    this.bindHashPath(hash, full);
     return full;
   }
 

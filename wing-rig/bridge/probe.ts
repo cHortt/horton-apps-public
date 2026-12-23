@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseWingSnap } from '../src/parser/wingSnapParser';
+import { parseWingSnap, type ParsedWingSnapshot } from '../src/parser/wingSnapParser';
 import { WING_DEFAULT_PORT } from './protocol/wingCodec';
 import { discoverWingConsoles } from './protocol/wingDiscovery';
-import { WingTcpReadOnlyClient } from './protocol/wingTcpClient';
+import { WingTcpReadOnlyClient, type WingSyncStats } from './protocol/wingTcpClient';
 import { MockWingServer } from './simulator/mockWingServer';
 
-interface ProbeTarget {
+export interface ProbeTarget {
   host: string;
   port: number;
   name: string;
@@ -17,8 +17,43 @@ interface ProbeTarget {
   simulated?: boolean;
 }
 
-async function probeConsoleReadOnly(target: ProbeTarget, timeoutMs = 5000): Promise<void> {
-  console.log(
+export interface ProbeResult {
+  parsed: ParsedWingSnapshot;
+  tcpLocked: boolean;
+  syncStats: WingSyncStats;
+}
+
+/**
+ * Default timeout for read-only initial sync.
+ * Shallow 0xdd walks on Behringer WING firmware 3.1 / 3.1.2 issue ~2,400 pipelined
+ * definition requests; 15s gives ample headroom on slower LAN/Wi-Fi links while
+ * still completing in <1s against local simulators and failing promptly if stalled.
+ */
+export const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+
+function formatSyncDiagnostics(stats: WingSyncStats): string[] {
+  const totalValues = stats.matchedDataValues + stats.unmatchedDataValues;
+  const durationSec = (stats.durationMs / 1000).toFixed(2);
+  const prunedSuffix =
+    stats.prunedContainers > 0 ? ` (${stats.prunedContainers} pruned)` : '';
+  const truncatedSuffix = stats.defWalkTruncated ? ' [TRUNCATED]' : '';
+  const unmatchedSuffix =
+    stats.unmatchedDataValues > 0 && stats.prunedContainers > 0
+      ? ' (includes pruned subtrees)'
+      : '';
+  return [
+    `  [INFO] Def walk (${stats.defModeObserved}): ${stats.defRequestsSent} reqs (${stats.defResponsesReceived} done), ${stats.containerDefsResolved} containers${prunedSuffix}, ${stats.leafDefsResolved} leaves${truncatedSuffix}`,
+    `  [INFO] Data sync values:  ${stats.matchedDataValues} matched, ${stats.unmatchedDataValues} unmatched of ${totalValues}${unmatchedSuffix} (${durationSec}s)`,
+  ];
+}
+
+export async function probeConsoleReadOnly(
+  target: ProbeTarget,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  options?: { quiet?: boolean },
+): Promise<ProbeResult> {
+  const log = options?.quiet ? () => {} : console.log;
+  log(
     `\nProbing ${target.name} (${target.model}) @ ${target.host}:${target.port} [serial=${target.serial}, fw=${target.firmware}]`,
   );
 
@@ -31,33 +66,53 @@ async function probeConsoleReadOnly(target: ProbeTarget, timeoutMs = 5000): Prom
     snapshotDebounceMs: 25,
   });
 
-  await new Promise<void>((resolve, reject) => {
+  return await new Promise<ProbeResult>((resolve, reject) => {
     const timer = setTimeout(() => {
+      const stats = client.getSyncStats();
       client.stop();
-      reject(new Error(`Timed out after ${timeoutMs}ms waiting for initial TCP 2222 sync.`));
+      for (const line of formatSyncDiagnostics(stats)) {
+        log(line);
+      }
+      reject(
+        new Error(
+          `Timed out after ${timeoutMs}ms waiting for initial TCP 2222 sync (defReqs=${stats.defRequestsSent}, defDone=${stats.defResponsesReceived}, leaves=${stats.leafDefsResolved}, matched=${stats.matchedDataValues}, unmatched=${stats.unmatchedDataValues}).`,
+        ),
+      );
     }, timeoutMs);
 
     client.once('error', (err: Error) => {
       clearTimeout(timer);
+      const stats = client.getSyncStats();
       client.stop();
+      for (const line of formatSyncDiagnostics(stats)) {
+        log(line);
+      }
       reject(err);
     });
 
     client.once('snapshot', (rawSnapJson: string) => {
       clearTimeout(timer);
+      const syncStats = client.getSyncStats();
+      const tcpLocked = client.isTcpLocked;
       try {
         const parsed = parseWingSnap(rawSnapJson, { fileName: `${target.name}-probe.snap` });
-        console.log('  [OK] Native TCP 2222 handshake & read-only sync succeeded.');
-        console.log(`  [INFO] Console tcplock:   ${client.isTcpLocked ? 'LOCKED (remote writes blocked)' : 'Unlocked'}`);
-        console.log(`  [INFO] Active inputs:     ${parsed.stats.activeInputs}`);
-        console.log(`  [INFO] Active outputs:    ${parsed.stats.activeOutputs}`);
-        console.log(`  [INFO] Active channels:   ${parsed.stats.activeChannels}`);
-        console.log(`  [INFO] Active auxes:      ${parsed.stats.activeAuxes}`);
-        console.log(`  [INFO] Named mix buses:   ${parsed.stats.namedBuses}`);
-        console.log(`  [INFO] Pass-throughs:     ${parsed.stats.passthroughOutputs}`);
+        log('  [OK] Native TCP 2222 handshake & read-only sync succeeded.');
+        for (const line of formatSyncDiagnostics(syncStats)) {
+          log(line);
+        }
+        log(`  [INFO] Console tcplock:   ${tcpLocked ? 'LOCKED (remote writes blocked)' : 'Unlocked'}`);
+        log(`  [INFO] Active inputs:     ${parsed.stats.activeInputs}`);
+        log(`  [INFO] Active outputs:    ${parsed.stats.activeOutputs}`);
+        log(`  [INFO] Active channels:   ${parsed.stats.activeChannels}`);
+        log(`  [INFO] Active auxes:      ${parsed.stats.activeAuxes}`);
+        log(`  [INFO] Named mix buses:   ${parsed.stats.namedBuses}`);
+        log(`  [INFO] Pass-throughs:     ${parsed.stats.passthroughOutputs}`);
         client.stop();
-        resolve();
+        resolve({ parsed, tcpLocked, syncStats });
       } catch (err) {
+        for (const line of formatSyncDiagnostics(syncStats)) {
+          log(line);
+        }
         client.stop();
         reject(err);
       }
@@ -77,6 +132,8 @@ async function main(): Promise<void> {
 
   const explicitHost = getArg('--host');
   const explicitPort = Number.parseInt(getArg('--port') ?? String(WING_DEFAULT_PORT), 10);
+  const timeoutArg = Number.parseInt(getArg('--timeout') ?? String(DEFAULT_PROBE_TIMEOUT_MS), 10);
+  const timeoutMs = Number.isFinite(timeoutArg) && timeoutArg > 0 ? timeoutArg : DEFAULT_PROBE_TIMEOUT_MS;
 
   console.log('WING Rig Hardware Probe (Phase 1 — 100% Read-Only)');
   console.log('Zero write commands are ever sent by this utility.\n');
@@ -158,16 +215,21 @@ async function main(): Promise<void> {
     }
 
     console.log(`Discovered ${targets.length} WING console(s).`);
+    let failedCount = 0;
     for (const target of targets) {
       try {
-        await probeConsoleReadOnly(target);
+        await probeConsoleReadOnly(target, timeoutMs);
       } catch (err) {
+        failedCount += 1;
         console.error(
           `  [ERROR] Failed to probe ${target.name} @ ${target.host}:${target.port}: ${
             err instanceof Error ? err.message : String(err)
           }`,
         );
       }
+    }
+    if (failedCount > 0) {
+      process.exitCode = 1;
     }
   } finally {
     if (sim) {
@@ -176,4 +238,9 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+const isDirectEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectEntry) {
+  void main();
+}
