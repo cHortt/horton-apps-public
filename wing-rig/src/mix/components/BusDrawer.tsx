@@ -45,11 +45,17 @@ export function BusDrawer({
 }: BusDrawerProps) {
   const dragStartRef = useRef<{ pointerId: number; startY: number } | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  // Once the slide-up has played (or a drag interrupted it), never re-apply it: removing
+  // `animation: none` from the dragging class would otherwise restart the entrance animation.
+  const [entranceDone, setEntranceDone] = useState(false);
 
   useEffect(() => {
     if (!open) {
       dragStartRef.current = null;
       setDragOffsetY(0);
+      setIsDragging(false);
+      setEntranceDone(false);
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -66,6 +72,9 @@ export function BusDrawer({
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStartRef.current = { pointerId: e.pointerId, startY: e.clientY };
+    // Stop the entrance animation and any snap-back transition so the sheet tracks the finger 1:1.
+    setIsDragging(true);
+    setEntranceDone(true);
   };
 
   const handleDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -80,10 +89,14 @@ export function BusDrawer({
     if (!drag || drag.pointerId !== e.pointerId) return;
     const delta = Math.max(0, e.clientY - drag.startY);
     dragStartRef.current = null;
-    setDragOffsetY(0);
+    setIsDragging(false);
     if (delta >= SWIPE_DISMISS_THRESHOLD_PX) {
+      // Leave the sheet where the finger released it; it unmounts on close.
       onClose();
+      return;
     }
+    // Below the threshold: snap back to rest with the CSS transition (only active while not dragging).
+    setDragOffsetY(0);
   };
 
   return (
@@ -97,8 +110,13 @@ export function BusDrawer({
       }}
     >
       <div
-        style={dragOffsetY > 0 ? { transform: `translateY(${dragOffsetY}px)` } : undefined}
-        className="mix-sheet-panel flex w-full max-w-2xl max-h-[calc(78dvh-env(safe-area-inset-top))] flex-col rounded-t-3xl border-t border-white/10 bg-[#070709]/95 shadow-2xl overflow-hidden"
+        data-testid="bus-sheet-panel"
+        data-dragging={isDragging ? 'true' : 'false'}
+        style={{ transform: `translateY(${dragOffsetY}px)` }}
+        onAnimationEnd={(e) => {
+          if (e.target === e.currentTarget) setEntranceDone(true);
+        }}
+        className={`${['mix-sheet-panel', entranceDone ? 'mix-sheet-entered' : '', isDragging ? 'mix-sheet-dragging' : ''].filter(Boolean).join(' ')} flex w-full max-w-2xl max-h-[calc(78dvh-env(safe-area-inset-top))] flex-col rounded-t-3xl border-t border-white/10 bg-[#070709]/95 shadow-2xl overflow-hidden`}
       >
         {/* Subtle centered grab handle (supports swipe-down to dismiss) */}
         <div

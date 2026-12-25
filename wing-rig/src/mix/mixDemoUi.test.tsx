@@ -785,4 +785,52 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master fader"');
     expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master level"');
   });
+
+  it('lets the bottom-sheet swipe-down drag transform apply instead of being overridden by a filled slide-up animation', () => {
+    const engine = new DemoMixEngine();
+    const css = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'mix.css'), 'utf8');
+
+    // Grab the top-level ".mix-sheet-panel { ... }" rule (not the reduced-motion override).
+    const panelRule = css.match(/\n\.mix-sheet-panel\s*\{([^}]*)\}/);
+    expect(panelRule).not.toBeNull();
+    const panelBody = panelRule![1];
+    const animation = panelBody.match(/animation:\s*mix-sheet-slide-up[^;]*;/);
+    expect(animation).not.toBeNull();
+    // "both"/"forwards" keep the final keyframe (translateY(0)) applied after the entrance,
+    // and a filled animation beats the inline drag transform, freezing the sheet mid-swipe.
+    expect(animation![0]).not.toMatch(/\b(both|forwards)\b/);
+    expect(animation![0]).toMatch(/\bbackwards\b/);
+    // Snap-back transition exists for releases below the dismiss threshold.
+    expect(panelBody).toMatch(/transition:\s*transform/);
+
+    // While dragging, the entrance animation and snap transition are both disabled.
+    const draggingRule = css.match(/\.mix-sheet-panel\.mix-sheet-dragging\s*\{([^}]*)\}/);
+    expect(draggingRule).not.toBeNull();
+    expect(draggingRule![1]).toMatch(/animation:\s*none/);
+    expect(draggingRule![1]).toMatch(/transition:\s*none/);
+
+    // Once entered, the slide-up stays retired so ending a drag cannot restart it.
+    const enteredRule = css.match(/\.mix-sheet-panel\.mix-sheet-entered\s*\{([^}]*)\}/);
+    expect(enteredRule).not.toBeNull();
+    expect(enteredRule![1]).toMatch(/animation:\s*none/);
+
+    // At rest the panel carries an explicit inline transform and is not marked as dragging.
+    const drawerHtml = renderToStaticMarkup(
+      <BusDrawer
+        open
+        buses={engine.catalog.buses}
+        activeBusIndex={3}
+        connectionStatus="demo"
+        onSelectBus={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    const panelTag = drawerHtml.match(/<div[^>]*data-testid="bus-sheet-panel"[^>]*>/);
+    expect(panelTag).not.toBeNull();
+    expect(panelTag![0]).toContain('mix-sheet-panel');
+    expect(panelTag![0]).not.toContain('mix-sheet-dragging');
+    expect(panelTag![0]).not.toContain('mix-sheet-entered');
+    expect(panelTag![0]).toContain('data-dragging="false"');
+    expect(panelTag![0]).toContain('transform:translateY(0px)');
+  });
 });
