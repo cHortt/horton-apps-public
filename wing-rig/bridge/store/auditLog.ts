@@ -24,6 +24,8 @@ export interface AppendAuditInput {
   changes: BridgeAuditChange[];
   rollbackId?: string;
   revertsRollbackId?: string;
+  busIndex?: number;
+  musicianMeta?: BridgeAuditEntry['musicianMeta'];
 }
 
 const DEFAULT_MAX_MEMORY_ENTRIES = 250;
@@ -31,8 +33,8 @@ const DEFAULT_MAX_MEMORY_ENTRIES = 250;
 /**
  * Zero-dependency persistent append-only NDJSON audit log (`<dataDir>/audit.jsonl`).
  *
- * - Every console write (Tier 1, Tier 2, Booth UI Patch Studio push, and Undo) appends
- *   a single JSON line. Existing lines are never mutated or rewritten.
+ * - Every console write (Tier 1, Tier 2, Booth UI Patch Studio push, Musician /mix, and Undo)
+ *   appends a single JSON line. Existing lines are never mutated or rewritten.
  * - On startup, tails recent lines into memory and reconstructs `undoneBy` links from
  *   appended `revertsRollbackId` records so Activity Feed and Undo survive bridge restarts.
  */
@@ -77,6 +79,8 @@ export class AuditLogStore {
       consoleNodeId: input.consoleNodeId,
       changes: input.changes.map((c) => ({ ...c })),
       ...(input.revertsRollbackId ? { revertsRollbackId: input.revertsRollbackId } : {}),
+      ...(typeof input.busIndex === 'number' ? { busIndex: input.busIndex } : {}),
+      ...(input.musicianMeta ? { musicianMeta: structuredClone(input.musicianMeta) } : {}),
     };
 
     if (this.filePath) {
@@ -94,6 +98,17 @@ export class AuditLogStore {
   getRecent(limit = 50): BridgeAuditEntry[] {
     const safeLimit = Math.max(1, Math.min(this.maxMemoryEntries, Math.round(limit)));
     return this.entries.slice(0, safeLimit).map((e) => structuredClone(e));
+  }
+
+  /**
+   * Returns recent musician audit entries belonging to a specific monitor bus (newest first).
+   */
+  getRecentForBus(busIndex: number, limit = 60): BridgeAuditEntry[] {
+    const safeLimit = Math.max(1, Math.min(this.maxMemoryEntries, Math.round(limit)));
+    return this.entries
+      .filter((e) => e.actor === 'musician' && e.busIndex === busIndex)
+      .slice(0, safeLimit)
+      .map((e) => structuredClone(e));
   }
 
   /**

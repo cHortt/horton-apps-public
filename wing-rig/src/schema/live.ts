@@ -1,5 +1,15 @@
 import type { RigDocument } from './rig';
 import type { StagedPatchEntry } from './patch';
+import type {
+  MixActionResponse,
+  MixBusSnapshot,
+  MixCatalog,
+  MixChangeSummary,
+  MixHistoryEntry,
+  MixOrigin,
+  MixResolverKind,
+  MixSourceKind,
+} from '../mix/types';
 
 export type WingPrimitiveValue = string | number | boolean | null;
 
@@ -214,7 +224,7 @@ export interface BridgeAuditEntry {
   id: string;
   rollbackId: string;
   timestamp: string;
-  actor: 'agent' | 'booth-ui' | 'undo';
+  actor: 'agent' | 'booth-ui' | 'undo' | 'musician';
   tier: 1 | 2;
   mode: BridgeControlMode;
   action: string;
@@ -223,6 +233,15 @@ export interface BridgeAuditEntry {
   changes: BridgeAuditChange[];
   revertsRollbackId?: string;
   undoneBy?: string;
+  /** Optional 1-based monitor bus index for Phase 3 musician /mix session history */
+  busIndex?: number;
+  musicianMeta?: {
+    origin: MixOrigin;
+    requestText: string;
+    changes?: MixChangeSummary[];
+    resolverSource?: MixResolverKind;
+    simulated?: boolean;
+  };
 }
 
 export interface LiveBridgeHealth {
@@ -331,6 +350,29 @@ export type BridgeServerMessage =
       restoredWrites?: number;
     }
   | {
+      type: 'mix_catalog';
+      requestId?: string;
+      catalog: MixCatalog;
+    }
+  | {
+      type: 'mix_bus_state';
+      requestId?: string;
+      busIndex: number;
+      snapshot: MixBusSnapshot;
+      history: MixHistoryEntry[];
+    }
+  | {
+      type: 'mix_action_result';
+      requestId: string;
+      result: MixActionResponse;
+    }
+  | {
+      type: 'mix_bus_updated';
+      busIndex: number;
+      snapshot: MixBusSnapshot;
+      historyEntry?: MixHistoryEntry;
+    }
+  | {
       type: 'error';
       code: string;
       message: string;
@@ -346,6 +388,48 @@ export type BridgeClientMessage =
   | { type: 'sync_now'; consoleNodeId?: string }
   | { type: 'subscribe_meters'; intervalMs?: number }
   | { type: 'unsubscribe_meters' }
+  | {
+      type: 'mix_get_catalog';
+      requestId?: string;
+    }
+  | {
+      type: 'mix_get_bus';
+      requestId?: string;
+      busIndex: number;
+    }
+  | {
+      type: 'mix_set_send';
+      requestId?: string;
+      busIndex: number;
+      kind: MixSourceKind;
+      index: number;
+      levelDb?: number;
+      on?: boolean;
+      commit?: boolean;
+      dragStartLevelDb?: number;
+      origin?: MixOrigin;
+      requestText?: string;
+    }
+  | {
+      type: 'mix_chat';
+      requestId: string;
+      busIndex: number;
+      text: string;
+      meSourceIds?: string[];
+      stepSizeDb?: number;
+      origin?: MixOrigin;
+    }
+  | {
+      type: 'mix_undo';
+      requestId: string;
+      busIndex: number;
+      rollbackId: string;
+    }
+  | {
+      type: 'mix_reset';
+      requestId: string;
+      busIndex: number;
+    }
   | {
       type: 'bind_console';
       binding: ConsoleBinding;

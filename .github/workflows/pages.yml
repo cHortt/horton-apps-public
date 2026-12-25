@@ -41,6 +41,8 @@ jobs:
           cp -r smokies-trip _site/smokies-trip
           cp -r learning _site/learning
           cp -r wing-rig/dist/. _site/wing-rig/
+          test -f _site/wing-rig/index.html
+          test -f _site/wing-rig/mix/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

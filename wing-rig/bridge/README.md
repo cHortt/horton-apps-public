@@ -63,9 +63,36 @@ All `/api/v1/*` and `/mcp` routes require `Authorization: Bearer <credential>` (
 | `/api/v1/tier2/stage` | `POST` | `stage_high_risk_change` | Tier 2 Preview (0 writes) | Preview `+48V`, preamp gain, `> ±6 dB` jumps, `main`/`mtx`/`dca` mutes, or dual-console `StagedPatchEntry[]` routing; issues single-use 5-min `confirmToken` |
 | `/api/v1/tier2/confirm` | `POST` | `confirm_staged_change` | Tier 2 (`rehearsal`) | Execute staged plan with single-use `confirmToken`, `reason`, and explicit risk confirmations |
 
+## Phase 3 Musicians' `/mix` IEM App & Endpoints
+
+The Bridge Host also serves the dark OLED musicians' IEM app at `http://<bridge-host>:8765/mix/` (with `?bus=N` deep links and offline Demo Mode at `/mix/?demo=1`, also hosted statically on GitHub Pages under `wing-rig/mix/?demo=1`).
+
+- **Safety & Sandbox:** Musician endpoints target **only** the Monitor Console (never FOH) and enforce the server-side **Hard Per-Bus Sandbox Validator** allowing only `ch.<1..40>.send.<bus>.(lvl|on)` and `aux.<1..8>.send.<bus>.(lvl|on)` for the active bus.
+- **Availability:** Active during rehearsal and `service-lock` without PIN or `rehearsal` mode, while still blocked by `--read-only` / `WING_BRIDGE_READ_ONLY=1` and console `$syscfg.tcplock`. Musician endpoints can never change bridge control mode.
+- **Audit & Undo:** Chat, Quick Actions, manual faders (throttled ~50 ms while dragging, single `start → end` commit on release), Undo, and Reset to Session Start all write `actor: 'musician'` entries to the shared `audit.jsonl`.
+
+| Endpoint / WS Message | Method / Direction | Purpose |
+|---|---|---|
+| `/api/mix/catalog` · `mix_get_catalog` | `GET` / WS | List 16 monitor buses and 48 sources (40 channels + 8 auxes) with names, icons, and WING `col` |
+| `/api/mix/bus/:busIndex` · `mix_get_bus` | `GET` / WS | Read one bus's 48 sends (`lvl` + `on`), master dB, and per-bus session history |
+| `/api/mix/bus/:busIndex/chat` · `mix_chat` | `POST` / WS | Resolve natural-language / Quick Action request via `MixIntentResolver` (`±6 dB` cap, `+3 dB` ear-safety ceiling) and apply |
+| `/api/mix/bus/:busIndex/send` · `mix_set_send` | `POST` / WS | Direct live fader / `ON` write (supports `commit: false` during drag and `commit: true` + `dragStartLevelDb` on release) |
+| `/api/mix/bus/:busIndex/undo` · `mix_undo` | `POST` / WS | Undo one history entry belonging strictly to `:busIndex` |
+| `/api/mix/bus/:busIndex/reset` · `mix_reset` | `POST` / WS | Reset `:busIndex` sends back to the captured session-start snapshot |
+
+### Optional Signed Webhook LLM Fallback (Env-Only)
+When `LocalRuleResolver` cannot parse a request, `MusicianMixService` can optionally call a private signed webhook (`WebhookLlmResolver`):
+
+```bash
+export WING_MIX_WEBHOOK_URL="https://your-private-resolver/mix"
+export WING_MIX_WEBHOOK_SECRET="<hmac-sha256-shared-secret>"
+```
+
+Outbound payloads are signed with `X-Wing-Signature-256: sha256=<hmac>` and `X-Wing-Timestamp`. Never commit webhook URLs or signing secrets. Returned actions still pass through the `±6 dB` cap, `+3 dB` ear-safety ceiling, and Hard Per-Bus Sandbox Validator.
+
 ## Private Remote Access via Tailscale Serve (Optional)
 
-To let an authorized AI assistant or sound engineer reach `/mcp` and `/api/v1/*` privately over your tailnet with automatic HTTPS (without opening router ports or exposing the bridge to the public internet):
+To let an authorized AI assistant or sound engineer reach `/mcp` and `/api/v1/*` privately over your private network with automatic HTTPS (without opening router ports or exposing the Bridge Host to the public internet):
 
 ```bash
 # 1. Start wing-bridge bound to loopback (or LAN) with a strong bearer secret
@@ -74,9 +101,7 @@ npm run bridge:start -- --host 127.0.0.1 --port 8765 --read-only
 
 # 2. Publish HTTPS over your private tailnet only (never tailscale funnel)
 tailscale serve --bg http://127.0.0.1:8765
-# -> Accessible only inside your tailnet at:
-#    https://wing-bridge.tailnet-example.ts.net/mcp
-#    https://wing-bridge.tailnet-example.ts.net/api/v1/health
 ```
 
-> Use `tailscale serve` (tailnet-private) and **never** `tailscale funnel` (public internet). Always pair Tailscale ACLs with `WING_BRIDGE_AGENT_TOKEN` bearer authentication.
+> Use `tailscale serve` (private peers only) and **never** `tailscale funnel` (public internet). Always pair ACLs with `WING_BRIDGE_AGENT_TOKEN` bearer authentication.
+

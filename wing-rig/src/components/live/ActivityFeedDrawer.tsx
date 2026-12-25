@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Headphones,
   KeyRound,
   Lock,
   Monitor,
@@ -76,6 +77,16 @@ function formatActionLabel(entry: BridgeAuditEntry): string {
       return 'Linked Dual-Console Route';
     case 'booth.patch_push':
       return 'Booth Patch Studio Push';
+    case 'musician.chat':
+      return `Musician IEM Chat${entry.busIndex ? ` (Bus ${entry.busIndex})` : ''}`;
+    case 'musician.quick_action':
+      return `Musician Quick Action${entry.busIndex ? ` (Bus ${entry.busIndex})` : ''}`;
+    case 'musician.fader':
+      return `Musician Fader${entry.busIndex ? ` (Bus ${entry.busIndex})` : ''}`;
+    case 'musician.undo':
+      return `Musician Undo${entry.busIndex ? ` (Bus ${entry.busIndex})` : ''}`;
+    case 'musician.reset':
+      return `Musician Reset${entry.busIndex ? ` (Bus ${entry.busIndex})` : ''}`;
     case 'undo':
       return `Undo (${entry.revertsRollbackId ?? 'previous action'})`;
     default:
@@ -337,11 +348,17 @@ export function ActivityFeedDrawer({ rig, live, onClose }: ActivityFeedDrawerPro
                         Icon: Monitor,
                         cls: 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300',
                       }
-                    : {
-                        label: 'Undo',
-                        Icon: RotateCcw,
-                        cls: 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300',
-                      };
+                    : entry.actor === 'musician'
+                      ? {
+                          label: entry.busIndex ? `Musician · B${entry.busIndex}` : 'Musician',
+                          Icon: Headphones,
+                          cls: 'border-purple-300 dark:border-purple-700 bg-purple-50 dark:bg-purple-950/70 text-purple-800 dark:text-purple-300',
+                        }
+                      : {
+                          label: 'Undo',
+                          Icon: RotateCcw,
+                          cls: 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300',
+                        };
 
               const ActorIcon = actorBadge.Icon;
 
