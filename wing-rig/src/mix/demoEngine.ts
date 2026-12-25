@@ -12,8 +12,12 @@ import {
   MIX_EAR_SAFETY_MAX_DB,
   MIX_INFINITY_DB,
   MIX_MIN_LEVEL_DB,
+  buildMusicianMasterPath,
   buildMusicianSendPath,
+  clampMusicianFaderLevelDb,
   isValidBusIndex,
+  validateMusicianMasterPath,
+  validateMusicianMasterWrite,
   validateMusicianWrite,
 } from './sandbox';
 import { formatMixDb } from './wingColors';
@@ -139,9 +143,9 @@ export class DemoMixEngine {
   }
 
   /**
-   * Direct send adjustment (used by manual fader drags, ON toggles, and Quick Actions).
-   * When `commit === false` (during an active drag), mutates live state without creating a history entry.
-   * When `commit !== false`, logs one unified entry using `dragStartLevelDb` if provided.
+   * Direct send adjustment (used by manual fader drags, ON toggles, and non-fader direct calls).
+   * Manual fader changes (`origin === 'fader'` or `commit === false`) apply to live state and
+   * update the snapshot normally without creating rollback/history entries.
    */
   setSend(
     busIndex: number,
@@ -173,6 +177,8 @@ export class DemoMixEngine {
       };
     }
 
+    const origin = input.origin ?? 'fader';
+    const shouldLogHistory = input.commit !== false && origin !== 'fader';
     const changes: MixChangeSummary[] = [];
 
     if (typeof input.levelDb === 'number') {
@@ -190,7 +196,7 @@ export class DemoMixEngine {
         typeof input.dragStartLevelDb === 'number' ? input.dragStartLevelDb : current.levelDb;
       current.levelDb = clamped;
 
-      if (input.commit !== false && Math.abs(beforeLvl - clamped) >= 0.05) {
+      if (shouldLogHistory && Math.abs(beforeLvl - clamped) >= 0.05) {
         changes.push({
           sourceId,
           kind: input.kind,
@@ -215,7 +221,7 @@ export class DemoMixEngine {
       const beforeOn = current.on;
       current.on = input.on;
 
-      if (input.commit !== false && beforeOn !== input.on) {
+      if (shouldLogHistory && beforeOn !== input.on) {
         changes.push({
           sourceId,
           kind: input.kind,
@@ -233,8 +239,7 @@ export class DemoMixEngine {
     snap.updatedAt = new Date().toISOString();
 
     let historyEntry: MixHistoryEntry | undefined;
-    if (input.commit !== false && changes.length > 0) {
-      const origin = input.origin ?? 'fader';
+    if (shouldLogHistory && changes.length > 0) {
       const summary = changes
         .map((c) =>
           c.param === 'lvl'
@@ -248,7 +253,7 @@ export class DemoMixEngine {
         busIndex,
         timestamp: snap.updatedAt,
         origin,
-        requestText: input.requestText?.trim() || (origin === 'fader' ? 'Manual fader' : summary),
+        requestText: input.requestText?.trim() || summary,
         summary,
         changes,
       };
@@ -259,6 +264,62 @@ export class DemoMixEngine {
       ok: true,
       busIndex,
       historyEntry,
+      snapshot: structuredClone(snap),
+      history: this.getBusHistory(busIndex),
+    };
+  }
+
+  /**
+   * Direct manual bus master fader adjustment (`bus.<busIndex>.fdr`).
+   * Strictly scoped to the selected bus, clamped to the ear-safety ceiling (+3 dB)
+   * and minimum (-90 dB / -∞), and never recorded in undo/history.
+   */
+  setMaster(
+    busIndex: number,
+    input: {
+      levelDb: number;
+      path?: string;
+    },
+  ): MixActionResponse {
+    if (!isValidBusIndex(busIndex)) {
+      return { ok: false, busIndex, code: 'INVALID_BUS', error: `Invalid bus ${busIndex}.` };
+    }
+
+    if (typeof input.path === 'string') {
+      const rawCheck = validateMusicianMasterPath(input.path, busIndex);
+      if (!rawCheck.ok) {
+        return { ok: false, busIndex, code: rawCheck.code, error: rawCheck.error };
+      }
+    }
+
+    if (typeof input.levelDb !== 'number' || !Number.isFinite(input.levelDb)) {
+      return {
+        ok: false,
+        busIndex,
+        code: 'INVALID_VALUE',
+        error: 'Bus master level requires a finite numeric dB value.',
+      };
+    }
+
+    const clamped = clampMusicianFaderLevelDb(input.levelDb);
+    const path = buildMusicianMasterPath(busIndex);
+    const check = validateMusicianMasterWrite(path, clamped, busIndex);
+    if (!check.ok) {
+      return { ok: false, busIndex, code: check.code, error: check.error };
+    }
+
+    const snap = this.ensureBus(busIndex);
+    snap.masterDb = clamped;
+    snap.updatedAt = new Date().toISOString();
+
+    const busInfo = this.catalog.buses.find((b) => b.busIndex === busIndex);
+    if (busInfo) {
+      busInfo.faderDb = clamped;
+    }
+
+    return {
+      ok: true,
+      busIndex,
       snapshot: structuredClone(snap),
       history: this.getBusHistory(busIndex),
     };
@@ -309,7 +370,11 @@ export class DemoMixEngine {
     // Handle undo / reset intents directly
     if (resolveResult.actions.some((a) => a.type === 'undo')) {
       const latest = (this.historyByBus.get(busIndex) ?? []).find(
-        (e) => !e.undoneBy && e.origin !== 'undo' && e.changes.length > 0,
+        (e) =>
+          !e.undoneBy &&
+          e.origin !== 'undo' &&
+          e.origin !== 'fader' &&
+          e.changes.length > 0,
       );
       if (!latest) {
         return {
@@ -429,7 +494,7 @@ export class DemoMixEngine {
     const snap = this.ensureBus(busIndex);
     const list = this.historyByBus.get(busIndex) ?? [];
     const target = list.find((e) => e.rollbackId === rollbackId);
-    if (!target) {
+    if (!target || target.origin === 'fader') {
       return { ok: false, busIndex, code: 'NOT_FOUND', error: 'History entry not found for this bus.' };
     }
     if (target.undoneBy) {

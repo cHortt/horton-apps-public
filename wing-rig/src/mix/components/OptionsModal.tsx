@@ -360,7 +360,7 @@ export function OptionsModal({
             <div>
               <h3 className="text-sm font-semibold text-white">Clear Chat Screen</h3>
               <p className="text-xs text-zinc-400">
-                Clears local chat bubbles only — console levels &amp; History stay intact
+                Clears local chat bubbles only — console mix levels stay intact
               </p>
             </div>
             <button

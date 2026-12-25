@@ -411,6 +411,13 @@ export type BridgeClientMessage =
       requestText?: string;
     }
   | {
+      type: 'mix_set_master';
+      requestId?: string;
+      busIndex: number;
+      levelDb: number;
+      path?: string;
+    }
+  | {
       type: 'mix_chat';
       requestId: string;
       busIndex: number;

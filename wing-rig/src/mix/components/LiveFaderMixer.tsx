@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { History, MessageSquare, User } from 'lucide-react';
-import { MIX_EAR_SAFETY_MAX_DB, MIX_INFINITY_DB, MIX_MIN_LEVEL_DB } from '../sandbox';
+import { MessageSquare, Minus, Plus, User } from 'lucide-react';
+import {
+  MIX_EAR_SAFETY_MAX_DB,
+  MIX_INFINITY_DB,
+  MIX_MIN_LEVEL_DB,
+  clampMusicianFaderLevelDb,
+} from '../sandbox';
 import type {
   MixBusInfo,
   MixBusSnapshot,
@@ -25,10 +30,11 @@ interface LiveFaderMixerProps {
   effectiveMeSourceIds: string[];
   hideUnusedChannels: boolean;
   onReturnToChat: () => void;
-  onOpenHistory: () => void;
   onDragFader: (source: MixSourceInfo, levelDb: number) => void;
   onCommitFader: (source: MixSourceInfo, levelDb: number, dragStartLevelDb: number) => Promise<void>;
   onToggleSendOn: (source: MixSourceInfo) => Promise<void>;
+  onDragMaster: (levelDb: number) => void;
+  onCommitMaster: (levelDb: number) => Promise<void>;
 }
 
 /**
@@ -152,10 +158,7 @@ function FaderStrip({
     else return;
     e.preventDefault();
     const base = send.levelDb <= MIX_MIN_LEVEL_DB ? -18 : send.levelDb;
-    const nextDb = Math.max(
-      MIX_INFINITY_DB,
-      Math.min(MIX_EAR_SAFETY_MAX_DB, Math.round((base + delta) * 10) / 10),
-    );
+    const nextDb = clampMusicianFaderLevelDb(base + delta);
     onDrag(source, nextDb);
     void onCommit(source, nextDb, send.levelDb);
   };
@@ -306,6 +309,219 @@ function FaderStrip({
   );
 }
 
+interface MasterFaderStripProps {
+  bus: MixBusInfo;
+  masterDb: number;
+  sliderRef: React.RefObject<HTMLDivElement | null>;
+  onDragMaster: (levelDb: number) => void;
+  onCommitMaster: (levelDb: number) => Promise<void>;
+}
+
+/**
+ * Dedicated pinned Bus Master fader strip on the right edge of the Live Fader Mixer.
+ * Controls `bus.<selectedBus>.fdr` directly (ear-safety clamped to -90..+3 dB / -∞).
+ * Manual control only — never logged to undo/history.
+ */
+function MasterFaderStrip({
+  bus,
+  masterDb,
+  sliderRef,
+  onDragMaster,
+  onCommitMaster,
+}: MasterFaderStripProps) {
+  const draggingRef = useRef<{ pointerId: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const busColor = getWingStageColor(bus.col);
+  const faderPos = sendDbToFaderPosition(masterDb);
+  const unityPos = sendDbToFaderPosition(0);
+  const atMax = masterDb >= MIX_EAR_SAFETY_MAX_DB;
+  const atMin = masterDb <= MIX_MIN_LEVEL_DB;
+
+  const computeDbFromClientY = (clientY: number): number => {
+    const track = sliderRef.current;
+    if (!track) return masterDb;
+    const rect = track.getBoundingClientRect();
+    if (rect.height <= 0) return masterDb;
+    const relFromBottom = (rect.bottom - clientY) / rect.height;
+    return faderPositionToSendDb(relFromBottom);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const nextDb = computeDbFromClientY(e.clientY);
+    draggingRef.current = { pointerId: e.pointerId };
+    setIsDragging(true);
+    onDragMaster(nextDb);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = draggingRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    const nextDb = computeDbFromClientY(e.clientY);
+    onDragMaster(nextDb);
+  };
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = draggingRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    draggingRef.current = null;
+    setIsDragging(false);
+    const finalDb = computeDbFromClientY(e.clientY);
+    void onCommitMaster(finalDb);
+  };
+
+  const nudgeMaster = (deltaDb: number) => {
+    const base = masterDb <= MIX_MIN_LEVEL_DB ? (deltaDb > 0 ? -18 : MIX_INFINITY_DB) : masterDb;
+    const nextDb =
+      base === MIX_INFINITY_DB
+        ? MIX_INFINITY_DB
+        : clampMusicianFaderLevelDb(base + deltaDb);
+    onDragMaster(nextDb);
+    void onCommitMaster(nextDb);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    let delta = 0;
+    if (e.key === 'ArrowUp') delta = 1;
+    else if (e.key === 'ArrowDown') delta = -1;
+    else if (e.key === 'PageUp') delta = 3;
+    else if (e.key === 'PageDown') delta = -3;
+    else return;
+    e.preventDefault();
+    nudgeMaster(delta);
+  };
+
+  return (
+    <aside
+      aria-label={`Bus ${bus.busIndex} Master fader`}
+      className="flex h-full shrink-0 border-l border-white/12 bg-[#050508] px-2 py-2.5"
+    >
+      <div
+        data-master-bus={bus.busIndex}
+        style={{ borderColor: busColor.rim, backgroundColor: 'rgba(255, 255, 255, 0.04)' }}
+        className="mix-fader-strip flex h-full shrink-0 flex-col rounded-2xl border overflow-hidden select-none"
+      >
+        {/* Solid active-bus WING console color bar */}
+        <div
+          aria-hidden="true"
+          className="h-2 w-full shrink-0"
+          style={{ backgroundColor: busColor.hex }}
+        />
+
+        {/* Master header + live dB readout */}
+        <div className="px-1.5 pt-2 pb-1.5 text-center shrink-0">
+          <div className="flex items-center justify-center">
+            <span
+              className="rounded px-1.5 py-0 text-[9px] font-bold tracking-wider text-black"
+              style={{ backgroundColor: busColor.hex }}
+            >
+              MASTER
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-[12px] font-semibold leading-tight text-zinc-100">
+            Bus {bus.busIndex}
+          </div>
+          <div
+            data-testid="master-db-readout"
+            className="mt-1 font-mono text-[11px] font-semibold text-white"
+          >
+            {formatStripDb(masterDb)}
+          </div>
+        </div>
+
+        {/* Tall vertical master fader track + tactile thumb */}
+        <div className="flex flex-1 min-h-[160px] items-stretch justify-center px-2 py-2">
+          <div
+            ref={sliderRef}
+            role="slider"
+            tabIndex={0}
+            aria-label={`Bus ${bus.busIndex} Master level`}
+            aria-valuemin={MIX_MIN_LEVEL_DB}
+            aria-valuemax={MIX_EAR_SAFETY_MAX_DB}
+            aria-valuenow={masterDb <= MIX_MIN_LEVEL_DB ? MIX_MIN_LEVEL_DB : masterDb}
+            aria-valuetext={formatMixDb(masterDb)}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            onKeyDown={handleKeyDown}
+            style={{ touchAction: 'none' }}
+            className="relative flex w-11 cursor-ns-resize items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
+          >
+            {/* Groove background */}
+            <div className="relative h-full w-3 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/15">
+              {/* Bus-colored fill */}
+              <div
+                className="absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-75"
+                style={{
+                  height: `${Math.round(faderPos * 100)}%`,
+                  backgroundColor: busColor.hex,
+                  opacity: 0.9,
+                }}
+              />
+            </div>
+
+            {/* 0 dB unity tick mark */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0.5 h-px bg-white/35"
+              style={{ bottom: `${Math.round(unityPos * 100)}%` }}
+            />
+
+            {/* Tactile master fader thumb */}
+            <div
+              aria-hidden="true"
+              style={{
+                bottom: `calc(${Math.round(faderPos * 100)}% - 18px)`,
+                borderColor: isDragging ? busColor.hex : busColor.rim,
+                boxShadow: isDragging
+                  ? `0 0 16px ${busColor.glow}, 0 4px 12px rgba(0,0,0,0.85)`
+                  : '0 3px 10px rgba(0,0,0,0.8)',
+              }}
+              className="pointer-events-none absolute left-1/2 flex h-9 w-8.5 -translate-x-1/2 flex-col items-center justify-center gap-1 rounded-lg border bg-gradient-to-b from-zinc-600 via-zinc-800 to-zinc-900"
+            >
+              <span className="h-[1.5px] w-5 rounded-full bg-white/80" />
+              <span className="h-[1px] w-3.5 rounded-full bg-black/75" />
+            </div>
+          </div>
+        </div>
+
+        {/* Fine -1 dB / +1 dB manual nudge controls */}
+        <div className="grid grid-cols-2 gap-1 px-1.5 pb-2 pt-1 shrink-0">
+          <button
+            type="button"
+            disabled={atMin}
+            aria-label="Decrease master level"
+            title="Master -1 dB"
+            onClick={() => nudgeMaster(-1)}
+            className="flex h-8 items-center justify-center rounded-full border border-white/12 bg-zinc-950 text-zinc-200 hover:bg-white/10 active:scale-95 disabled:opacity-35 transition cursor-pointer"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={atMax}
+            aria-label="Increase master level"
+            title="Master +1 dB"
+            onClick={() => nudgeMaster(1)}
+            style={
+              !atMax
+                ? { borderColor: busColor.rim, backgroundColor: busColor.bgTint }
+                : undefined
+            }
+            className="flex h-8 items-center justify-center rounded-full border border-white/12 text-white hover:brightness-110 active:scale-95 disabled:opacity-35 transition cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
 export function LiveFaderMixer({
   bus,
   sources,
@@ -315,17 +531,25 @@ export function LiveFaderMixer({
   effectiveMeSourceIds,
   hideUnusedChannels,
   onReturnToChat,
-  onOpenHistory,
   onDragFader,
   onCommitFader,
   onToggleSendOn,
+  onDragMaster,
+  onCommitMaster,
 }: LiveFaderMixerProps) {
   const stripElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const masterSliderRef = useRef<HTMLDivElement>(null);
   const meSet = useMemo(() => new Set(effectiveMeSourceIds), [effectiveMeSourceIds]);
 
   // Attempt landscape orientation lock where supported (gracefully ignored on iOS Safari / desktop)
   useEffect(() => {
-    const orient = typeof screen !== 'undefined' ? (screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void>; unlock?: () => void }) : undefined;
+    const orient =
+      typeof screen !== 'undefined'
+        ? (screen.orientation as ScreenOrientation & {
+            lock?: (mode: string) => Promise<void>;
+            unlock?: () => void;
+          })
+        : undefined;
     if (orient?.lock) {
       void orient.lock('landscape').catch(() => {});
     }
@@ -389,7 +613,7 @@ export function LiveFaderMixer({
           </span>
         </div>
 
-        {/* Right: Me jump (if mapped) + circular History icon + Master 0.0 dB badge */}
+        {/* Right: Me jump (if mapped) + interactive Master level badge */}
         <div className="flex items-center gap-1.5 shrink-0">
           {effectiveMeSourceIds.length > 0 && (
             <button
@@ -405,52 +629,60 @@ export function LiveFaderMixer({
           )}
           <button
             type="button"
-            aria-label="Open Session History"
-            title="Session History"
-            onClick={onOpenHistory}
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/8 text-zinc-200 hover:bg-white/15 active:scale-95 transition cursor-pointer"
+            onClick={() => masterSliderRef.current?.focus()}
+            aria-label={`Master level ${formatMixDb(snapshot.masterDb)}`}
+            title="Focus Master fader"
+            style={{ borderColor: busColor.rim }}
+            className="inline-flex min-h-[36px] items-center rounded-full border bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-zinc-100 hover:bg-white/10 active:scale-95 transition cursor-pointer"
           >
-            <History className="h-4 w-4" />
-          </button>
-          <div className="rounded-full border border-white/10 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-zinc-200">
-            <span className="hidden sm:inline text-zinc-500 mr-1">Master</span>
+            <span className="hidden sm:inline text-zinc-400 mr-1">Master</span>
             <span>{formatMixDb(snapshot.masterDb)}</span>
-          </div>
+          </button>
         </div>
       </header>
 
-      {/* Horizontally scrollable 48-channel fader bank (4-5 strips portrait, 8+ landscape) */}
-      <main
-        aria-label="Live Fader Mixer"
-        style={{ touchAction: 'pan-x' }}
-        className="mix-fader-bank flex flex-1 gap-2 overflow-x-auto overflow-y-hidden px-2.5 py-2.5 sm:px-3"
-      >
-        {visibleSources.map((src) => {
-          const send: MixSendState = snapshot.sends[src.id] ?? {
-            sourceId: src.id,
-            kind: src.kind,
-            index: src.index,
-            levelDb: MIX_INFINITY_DB,
-            on: false,
-          };
-          return (
-            <FaderStrip
-              key={src.id}
-              source={src}
-              send={send}
-              meterDb={metersBySourceId[src.id]}
-              isMe={meSet.has(src.id)}
-              onDrag={onDragFader}
-              onCommit={onCommitFader}
-              onToggleOn={onToggleSendOn}
-              stripRef={(el) => {
-                if (el) stripElementsRef.current.set(src.id, el);
-                else stripElementsRef.current.delete(src.id);
-              }}
-            />
-          );
-        })}
-      </main>
+      {/* Horizontally scrollable 48-channel fader bank + pinned right-edge Master fader strip */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        <main
+          aria-label="Live Fader Mixer"
+          style={{ touchAction: 'pan-x' }}
+          className="mix-fader-bank flex flex-1 gap-2 overflow-x-auto overflow-y-hidden px-2.5 py-2.5 sm:px-3"
+        >
+          {visibleSources.map((src) => {
+            const send: MixSendState = snapshot.sends[src.id] ?? {
+              sourceId: src.id,
+              kind: src.kind,
+              index: src.index,
+              levelDb: MIX_INFINITY_DB,
+              on: false,
+            };
+            return (
+              <FaderStrip
+                key={src.id}
+                source={src}
+                send={send}
+                meterDb={metersBySourceId[src.id]}
+                isMe={meSet.has(src.id)}
+                onDrag={onDragFader}
+                onCommit={onCommitFader}
+                onToggleOn={onToggleSendOn}
+                stripRef={(el) => {
+                  if (el) stripElementsRef.current.set(src.id, el);
+                  else stripElementsRef.current.delete(src.id);
+                }}
+              />
+            );
+          })}
+        </main>
+
+        <MasterFaderStrip
+          bus={bus}
+          masterDb={snapshot.masterDb}
+          sliderRef={masterSliderRef}
+          onDragMaster={onDragMaster}
+          onCommitMaster={onCommitMaster}
+        />
+      </div>
     </div>
   );
 }

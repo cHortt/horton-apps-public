@@ -3,13 +3,16 @@
  *
  * Enforced on the bridge (and mirrored in the client/demo engine):
  * Musicians may ONLY write:
- *   - ch.<1..40>.send.<selectedBus>.lvl
- *   - ch.<1..40>.send.<selectedBus>.on
- *   - aux.<1..8>.send.<selectedBus>.lvl
- *   - aux.<1..8>.send.<selectedBus>.on
+ *   - Send paths (chat, Quick Actions, and manual send faders):
+ *       - ch.<1..40>.send.<selectedBus>.lvl
+ *       - ch.<1..40>.send.<selectedBus>.on
+ *       - aux.<1..8>.send.<selectedBus>.lvl
+ *       - aux.<1..8>.send.<selectedBus>.on
+ *   - Manual bus master fader (Live Fader Mixer manual control ONLY — never chat/Quick Actions):
+ *       - bus.<selectedBus>.fdr  (enforcing -90..+3 dB ear-safety ceiling, plus -∞)
  *
- * Everything else (FOH console, other buses, main/mtx/dca, routing, preamps,
- * phantom power, EQ/dynamics, channel faders, mutes, bus masters, system config)
+ * Everything else (FOH console, other buses' sends or masters, bus mute, main/mtx/dca,
+ * routing, preamps, phantom power, EQ/dynamics, channel faders, mutes, system config)
  * is strictly rejected.
  */
 
@@ -21,7 +24,7 @@ export const MIX_MAX_AUX_INDEX = 8;
 
 /** Hard cap on any single chat/resolver request delta */
 export const MIX_MAX_REQUEST_DELTA_DB = 6;
-/** Ear-safety ceiling on resulting send level for musician requests */
+/** Ear-safety ceiling on resulting send and bus master levels for musician controls */
 export const MIX_EAR_SAFETY_MAX_DB = 3;
 /** Minimum active fader dB before -∞ */
 export const MIX_MIN_LEVEL_DB = -90;
@@ -40,6 +43,22 @@ export interface ParsedMusicianSendPath {
   sourceId: string;
 }
 
+export interface ParsedMusicianMasterPath {
+  /** Normalized Behringer WING dot path, e.g. "bus.3.fdr" */
+  normalizedPath: string;
+  kind: 'bus';
+  busIndex: number;
+  param: 'fdr';
+}
+
+export type SandboxValidationErrorCode =
+  | 'INVALID_BUS'
+  | 'PATH_FORBIDDEN'
+  | 'CROSS_BUS_FORBIDDEN'
+  | 'OUT_OF_RANGE'
+  | 'INVALID_VALUE'
+  | 'CONSOLE_FORBIDDEN';
+
 export type SandboxValidationResult =
   | {
       ok: true;
@@ -47,17 +66,23 @@ export type SandboxValidationResult =
     }
   | {
       ok: false;
-      code:
-        | 'INVALID_BUS'
-        | 'PATH_FORBIDDEN'
-        | 'CROSS_BUS_FORBIDDEN'
-        | 'OUT_OF_RANGE'
-        | 'INVALID_VALUE'
-        | 'CONSOLE_FORBIDDEN';
+      code: SandboxValidationErrorCode;
+      error: string;
+    };
+
+export type SandboxMasterValidationResult =
+  | {
+      ok: true;
+      parsed: ParsedMusicianMasterPath;
+    }
+  | {
+      ok: false;
+      code: SandboxValidationErrorCode;
       error: string;
     };
 
 const STRICT_SEND_PATH_RE = /^(ch|aux)[./]([1-9]\d*)[./]send[./]([1-9]\d*)[./](lvl|on)$/;
+const STRICT_MASTER_PATH_RE = /^bus[./]([1-9]\d*)[./]fdr$/;
 
 /**
  * Validates that a busIndex is an integer between 1 and 16.
@@ -69,6 +94,19 @@ export function isValidBusIndex(busIndex: unknown): busIndex is number {
     busIndex >= 1 &&
     busIndex <= MIX_MAX_BUS_INDEX
   );
+}
+
+/**
+ * Clamps a manual fader or bus master dB value to the musician ear-safety range:
+ *   <= -90 dB -> -144 (-∞)
+ *   -90..+3 dB -> rounded to 0.1 dB
+ *   > +3 dB -> +3 dB
+ */
+export function clampMusicianFaderLevelDb(levelDb: number): number {
+  if (!Number.isFinite(levelDb) || levelDb <= MIX_MIN_LEVEL_DB) {
+    return MIX_INFINITY_DB;
+  }
+  return Math.round(Math.min(MIX_EAR_SAFETY_MAX_DB, levelDb) * 10) / 10;
 }
 
 /**
@@ -88,6 +126,143 @@ export function buildMusicianSendPath(
     throw new Error(`Invalid ${kind} index: ${String(index)}`);
   }
   return `${kind}.${index}.send.${busIndex}.${param}`;
+}
+
+/**
+ * Builds a canonical WING dot-notation bus master fader path after validating bounds.
+ */
+export function buildMusicianMasterPath(busIndex: number): string {
+  if (!isValidBusIndex(busIndex)) {
+    throw new Error(`Invalid bus index: ${String(busIndex)}`);
+  }
+  return `bus.${busIndex}.fdr`;
+}
+
+/**
+ * Validates a manual bus master path (accepting dot `bus.B.fdr` or slash `/bus/B/fdr`)
+ * strictly scoped to `selectedBusIndex`.
+ */
+export function validateMusicianMasterPath(
+  rawPath: string,
+  selectedBusIndex: number,
+): SandboxMasterValidationResult {
+  if (!isValidBusIndex(selectedBusIndex)) {
+    return {
+      ok: false,
+      code: 'INVALID_BUS',
+      error: `Selected monitor bus must be an integer between 1 and ${MIX_MAX_BUS_INDEX}.`,
+    };
+  }
+
+  if (typeof rawPath !== 'string') {
+    return {
+      ok: false,
+      code: 'PATH_FORBIDDEN',
+      error: 'Parameter path must be a non-empty string.',
+    };
+  }
+
+  const trimmed = rawPath.trim().replace(/^\/+/, '');
+  if (!trimmed || trimmed.includes('..') || /\s/.test(trimmed)) {
+    return {
+      ok: false,
+      code: 'PATH_FORBIDDEN',
+      error: `Path "${rawPath}" is outside the musician bus master sandbox.`,
+    };
+  }
+
+  const usesSlash = trimmed.includes('/');
+  const usesDot = trimmed.includes('.');
+  if (usesSlash && usesDot) {
+    return {
+      ok: false,
+      code: 'PATH_FORBIDDEN',
+      error: `Path "${rawPath}" mixes path separators and is rejected.`,
+    };
+  }
+
+  const match = STRICT_MASTER_PATH_RE.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      code: 'PATH_FORBIDDEN',
+      error: `Path "${rawPath}" is forbidden: master control may only adjust bus.<selectedBus>.fdr.`,
+    };
+  }
+
+  const pathBus = Number.parseInt(match[1], 10);
+  if (!isValidBusIndex(pathBus)) {
+    return {
+      ok: false,
+      code: 'OUT_OF_RANGE',
+      error: `Bus index ${pathBus} is out of range (1..${MIX_MAX_BUS_INDEX}).`,
+    };
+  }
+
+  if (pathBus !== selectedBusIndex) {
+    return {
+      ok: false,
+      code: 'CROSS_BUS_FORBIDDEN',
+      error: `Cross-bus write rejected: path targets Bus ${pathBus} master, but active musician bus is Bus ${selectedBusIndex}.`,
+    };
+  }
+
+  return {
+    ok: true,
+    parsed: {
+      normalizedPath: `bus.${pathBus}.fdr`,
+      kind: 'bus',
+      busIndex: pathBus,
+      param: 'fdr',
+    },
+  };
+}
+
+/**
+ * Validates both path AND value for a manual musician bus master fader write.
+ * Enforces bus-scoping (`bus.<selectedBus>.fdr`), Monitor Console only,
+ * ear-safety ceiling (+3 dB), and minimum (-90 dB, with -∞ allowed at -144).
+ */
+export function validateMusicianMasterWrite(
+  rawPath: string,
+  value: unknown,
+  selectedBusIndex: number,
+  options?: { consoleRole?: string; consoleNodeId?: string },
+): SandboxMasterValidationResult {
+  if (
+    options?.consoleRole === 'foh' ||
+    (options?.consoleNodeId && /(^|[-_])foh($|[-_])/i.test(options.consoleNodeId))
+  ) {
+    return {
+      ok: false,
+      code: 'CONSOLE_FORBIDDEN',
+      error: 'FOH console writes are strictly forbidden from musician endpoints.',
+    };
+  }
+
+  const pathCheck = validateMusicianMasterPath(rawPath, selectedBusIndex);
+  if (!pathCheck.ok) return pathCheck;
+
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return {
+      ok: false,
+      code: 'INVALID_VALUE',
+      error: `Bus master level "${pathCheck.parsed.normalizedPath}" requires a finite numeric dB value.`,
+    };
+  }
+
+  if (
+    value !== MIX_INFINITY_DB &&
+    (value < MIX_MIN_LEVEL_DB || value > MIX_EAR_SAFETY_MAX_DB)
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_VALUE',
+      error: `Bus master level ${value} dB is outside allowed range (-∞ or ${MIX_MIN_LEVEL_DB}..+${MIX_EAR_SAFETY_MAX_DB} dB).`,
+    };
+  }
+
+  return pathCheck;
 }
 
 /**
