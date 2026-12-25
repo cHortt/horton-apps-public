@@ -16,6 +16,11 @@ import {
 import {
   MIX_EAR_SAFETY_MAX_DB,
   MIX_INFINITY_DB,
+  MIX_MIN_LEVEL_DB,
+  buildMusicianMasterPath,
+  clampMusicianFaderLevelDb,
+  validateMusicianMasterPath,
+  validateMusicianMasterWrite,
   validateMusicianPath,
   validateMusicianWrite,
 } from './sandbox';
@@ -140,6 +145,66 @@ describe('Hard Per-Bus Sandbox Validator', () => {
     // Value type checks
     expect(validateMusicianWrite('ch.1.send.3.lvl', true, 3).ok).toBe(false);
     expect(validateMusicianWrite('ch.1.send.3.on', -4, 3).ok).toBe(false);
+  });
+
+  it('allows only bus.<selectedBus>.fdr for manual master control with ear-safety ceiling and rejects all other paths', () => {
+    expect(buildMusicianMasterPath(3)).toBe('bus.3.fdr');
+    expect(validateMusicianMasterPath('bus.3.fdr', 3).ok).toBe(true);
+    const slash = validateMusicianMasterPath('/bus/3/fdr', 3);
+    expect(slash.ok).toBe(true);
+    if (slash.ok) {
+      expect(slash.parsed.normalizedPath).toBe('bus.3.fdr');
+    }
+
+    // Valid values: -90..+3 dB and -∞ (-144)
+    expect(validateMusicianMasterWrite('bus.3.fdr', 0, 3).ok).toBe(true);
+    expect(validateMusicianMasterWrite('bus.3.fdr', MIX_EAR_SAFETY_MAX_DB, 3).ok).toBe(true);
+    expect(validateMusicianMasterWrite('bus.3.fdr', MIX_MIN_LEVEL_DB, 3).ok).toBe(true);
+    expect(validateMusicianMasterWrite('bus.3.fdr', MIX_INFINITY_DB, 3).ok).toBe(true);
+
+    // Clamping helper matches +3 dB ceiling and -90 dB / -∞ floor
+    expect(clampMusicianFaderLevelDb(8)).toBe(MIX_EAR_SAFETY_MAX_DB);
+    expect(clampMusicianFaderLevelDb(-90)).toBe(MIX_INFINITY_DB);
+    expect(clampMusicianFaderLevelDb(-120)).toBe(MIX_INFINITY_DB);
+    expect(clampMusicianFaderLevelDb(-4.26)).toBe(-4.3);
+
+    // Reject values above +3 dB ceiling or invalid range/types
+    expect(validateMusicianMasterWrite('bus.3.fdr', 3.5, 3).ok).toBe(false);
+    expect(validateMusicianMasterWrite('bus.3.fdr', 10, 3).ok).toBe(false);
+    expect(validateMusicianMasterWrite('bus.3.fdr', -100, 3).ok).toBe(false);
+    expect(validateMusicianMasterWrite('bus.3.fdr', true, 3).ok).toBe(false);
+
+    // Reject cross-bus master, bus mute, mains, matrices, DCAs, channel faders, and sends
+    const crossBus = validateMusicianMasterPath('bus.4.fdr', 3);
+    expect(crossBus.ok).toBe(false);
+    if (!crossBus.ok) expect(crossBus.code).toBe('CROSS_BUS_FORBIDDEN');
+
+    const forbidden = [
+      'bus.1.fdr',
+      'bus.17.fdr',
+      'bus.3.mute',
+      'main.1.fdr',
+      'mtx.1.fdr',
+      'dca.1.fdr',
+      'ch.1.fdr',
+      'ch.1.send.3.lvl',
+      'bus.3/fdr',
+      '$syscfg.tcplock',
+    ];
+    for (const p of forbidden) {
+      expect(validateMusicianMasterPath(p, 3).ok, `Expected ${p} to be rejected`).toBe(false);
+    }
+
+    // FOH console rejected even on bus.3.fdr
+    const fohMaster = validateMusicianMasterWrite('bus.3.fdr', -2, 3, {
+      consoleRole: 'foh',
+      consoleNodeId: 'foh-wing',
+    });
+    expect(fohMaster.ok).toBe(false);
+    if (!fohMaster.ok) expect(fohMaster.code).toBe('CONSOLE_FORBIDDEN');
+
+    // Sends sandbox continues to reject bus master so chat/Quick Actions cannot touch master
+    expect(validateMusicianPath('bus.3.fdr', 3).ok).toBe(false);
   });
 });
 

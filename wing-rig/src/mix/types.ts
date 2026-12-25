@@ -172,6 +172,10 @@ export interface MixChatMessage {
   text: string;
   busIndex: number;
   changes?: MixChangeSummary[];
+  /** Rollback identifier for mix-changing console replies that support inline Undo */
+  rollbackId?: string;
+  /** True once this bubble's applied change has been undone */
+  undone?: boolean;
   clarification?: {
     prompt: string;
     options: MixClarificationOption[];

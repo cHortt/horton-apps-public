@@ -9,6 +9,7 @@ import {
   readMixPreferences,
   writeMixPreferences,
 } from './preferences';
+import { clampMusicianFaderLevelDb, isValidBusIndex } from './sandbox';
 import { formatMixDb } from './wingColors';
 import type {
   MixActionResponse,
@@ -70,6 +71,8 @@ export interface MixSessionController {
   dragFader: (source: MixSourceInfo, levelDb: number) => void;
   commitFader: (source: MixSourceInfo, levelDb: number, dragStartLevelDb: number) => Promise<void>;
   toggleSendOn: (source: MixSourceInfo) => Promise<void>;
+  dragMaster: (levelDb: number) => void;
+  commitMaster: (levelDb: number) => Promise<void>;
   undoEntry: (rollbackId: string) => Promise<void>;
   resetToSessionStart: () => Promise<void>;
   setMeMappingOverride: (busIndex: number, sourceIds: string[] | null) => void;
@@ -81,6 +84,157 @@ export interface MixSessionController {
   refreshLabels: () => void;
   reconnect: () => void;
   setMetersActive: (active: boolean) => void;
+}
+
+export function markMessageUndoneByRollbackId(
+  messages: MixChatMessage[],
+  rollbackId: string,
+): MixChatMessage[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.rollbackId === rollbackId && !m.undone) {
+      changed = true;
+      return { ...m, undone: true };
+    }
+    return m;
+  });
+  return changed ? next : messages;
+}
+
+export function applyConsoleReplyToMessages(
+  prev: MixChatMessage[],
+  busIndex: number,
+  res: MixActionResponse,
+): MixChatMessage[] {
+  const now = new Date().toISOString();
+  const id = `con-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (!res.ok) {
+    return [
+      ...prev,
+      {
+        id,
+        role: 'console',
+        timestamp: now,
+        busIndex,
+        text: res.error ?? 'Could not apply mix change.',
+        error: true,
+      },
+    ];
+  }
+
+  const rr = res.resolveResult;
+  if (rr?.status === 'ambiguous') {
+    return [
+      ...prev,
+      {
+        id,
+        role: 'console',
+        timestamp: now,
+        busIndex,
+        text: rr.prompt,
+        clarification: {
+          prompt: rr.prompt,
+          options: rr.options,
+          resolved: false,
+        },
+        simulated: rr.simulated,
+      },
+    ];
+  }
+
+  if (rr?.status === 'unresolved') {
+    return [
+      ...prev,
+      {
+        id,
+        role: 'console',
+        timestamp: now,
+        busIndex,
+        text: rr.message,
+        simulated: rr.simulated,
+        error: true,
+      },
+    ];
+  }
+
+  const changes = res.historyEntry?.changes ?? [];
+  const isUndoReply = res.historyEntry?.origin === 'undo';
+  const revertedRollbackId = res.historyEntry?.revertsRollbackId;
+  const canUndoInline = Boolean(
+    res.historyEntry?.rollbackId && !isUndoReply && changes.length > 0,
+  );
+
+  const header = isUndoReply
+    ? `Undone on Bus ${busIndex}:`
+    : res.historyEntry?.origin === 'reset'
+      ? `Reset Bus ${busIndex} to start of session:`
+      : changes.length > 0
+        ? `Done on Bus ${busIndex}:`
+        : `No change needed on Bus ${busIndex}.`;
+
+  const updatedPrev = revertedRollbackId
+    ? markMessageUndoneByRollbackId(prev, revertedRollbackId)
+    : prev;
+
+  return [
+    ...updatedPrev,
+    {
+      id,
+      role: 'console',
+      timestamp: now,
+      busIndex,
+      text: header,
+      changes: changes.length > 0 ? changes : undefined,
+      ...(canUndoInline
+        ? { rollbackId: res.historyEntry!.rollbackId, undone: false }
+        : {}),
+      notes: rr?.status === 'resolved' ? rr.notes : undefined,
+      simulated: rr?.simulated || res.historyEntry?.simulated,
+    },
+  ];
+}
+
+export function applyUndoResultToMessages(
+  prev: MixChatMessage[],
+  busIndex: number,
+  rollbackId: string,
+  res: MixActionResponse,
+): MixChatMessage[] {
+  if (res.ok && res.historyEntry) {
+    const marked = markMessageUndoneByRollbackId(prev, rollbackId);
+    return [
+      ...marked,
+      {
+        id: `con-undo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'console',
+        timestamp: new Date().toISOString(),
+        busIndex,
+        text: `Undone on Bus ${busIndex}:`,
+        changes: res.historyEntry.changes,
+      },
+    ];
+  }
+
+  if (!res.ok && res.code === 'ALREADY_UNDONE') {
+    return markMessageUndoneByRollbackId(prev, rollbackId);
+  }
+
+  if (!res.ok) {
+    return [
+      ...prev,
+      {
+        id: `con-undo-err-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        role: 'console',
+        timestamp: new Date().toISOString(),
+        busIndex,
+        text: res.error ?? 'Could not undo that change.',
+        error: true,
+      },
+    ];
+  }
+
+  return prev;
 }
 
 function makeWelcomeMessage(bus: MixBusInfo, isDemo: boolean): MixChatMessage {
@@ -394,6 +548,10 @@ export function useMixSession(): MixSessionController {
                 );
               return [msg.historyEntry!, ...updated].slice(0, 100);
             });
+            if (msg.historyEntry.revertsRollbackId) {
+              const revertedId = msg.historyEntry.revertsRollbackId;
+              setMessages((prev) => markMessageUndoneByRollbackId(prev, revertedId));
+            }
           }
         }
         return;
@@ -499,114 +657,54 @@ export function useMixSession(): MixSessionController {
     };
   }, [metersActive, isDemoMode, catalog.sources, sendWs]);
 
-  // Keep snapshot/history synced when bus switches
+  // Keep snapshot/history synced and clear chat cleanly whenever the active bus changes
   const selectBus = useCallback(
     (busIndex: number) => {
-      setPrefs((prev) => ({ ...prev, selectedBusIndex: busIndex }));
+      if (!isValidBusIndex(busIndex)) return;
+      if (busIndex === selectedBusRef.current) return;
+
+      selectedBusRef.current = busIndex;
+      setPrefs((prev) =>
+        prev.selectedBusIndex === busIndex ? prev : { ...prev, selectedBusIndex: busIndex },
+      );
+      setMessages([]);
+
       if (isDemoMode) {
         setSnapshot(demoEngineRef.current!.getBusSnapshot(busIndex));
         setHistory(demoEngineRef.current!.getBusHistory(busIndex));
       } else {
         sendWs({ type: 'mix_get_bus', busIndex });
       }
-
-      const targetBus = catalog.buses.find((b) => b.busIndex === busIndex);
-      if (targetBus) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `sys-switch-${busIndex}-${Date.now()}`,
-            role: 'system',
-            timestamp: new Date().toISOString(),
-            busIndex,
-            text: `Switched to ${targetBus.name} · Bus ${busIndex}`,
-          },
-        ]);
-      }
     },
-    [isDemoMode, sendWs, catalog.buses],
+    [isDemoMode, sendWs],
   );
+
+  // Safety net: clear chat if selectedBusIndex ever changes via another path
+  const prevBusIndexRef = useRef(prefs.selectedBusIndex);
+  useEffect(() => {
+    if (prevBusIndexRef.current !== prefs.selectedBusIndex) {
+      prevBusIndexRef.current = prefs.selectedBusIndex;
+      setMessages([]);
+    }
+  }, [prefs.selectedBusIndex]);
+
+  // Apply runtime ?bus=N deep link changes (e.g. browser history navigation)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onPopState = () => {
+      const parsed = parseMixUrlParams(window.location.search);
+      if (parsed.busIndex && parsed.busIndex !== selectedBusRef.current) {
+        selectBus(parsed.busIndex);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [selectBus]);
 
   const appendConsoleReplyFromResponse = useCallback(
     (busIndex: number, res: MixActionResponse) => {
-      const now = new Date().toISOString();
-      const id = `con-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-      if (!res.ok) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id,
-            role: 'console',
-            timestamp: now,
-            busIndex,
-            text: res.error ?? 'Could not apply mix change.',
-            error: true,
-          },
-        ]);
-        return;
-      }
-
-      const rr = res.resolveResult;
-      if (rr?.status === 'ambiguous') {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id,
-            role: 'console',
-            timestamp: now,
-            busIndex,
-            text: rr.prompt,
-            clarification: {
-              prompt: rr.prompt,
-              options: rr.options,
-              resolved: false,
-            },
-            simulated: rr.simulated,
-          },
-        ]);
-        return;
-      }
-
-      if (rr?.status === 'unresolved') {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id,
-            role: 'console',
-            timestamp: now,
-            busIndex,
-            text: rr.message,
-            simulated: rr.simulated,
-            error: true,
-          },
-        ]);
-        return;
-      }
-
-      const changes = res.historyEntry?.changes ?? [];
-      const header =
-        res.historyEntry?.origin === 'undo'
-          ? `Undone on Bus ${busIndex}:`
-          : res.historyEntry?.origin === 'reset'
-            ? `Reset Bus ${busIndex} to start of session:`
-            : changes.length > 0
-              ? `Done on Bus ${busIndex}:`
-              : `No change needed on Bus ${busIndex}.`;
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id,
-          role: 'console',
-          timestamp: now,
-          busIndex,
-          text: header,
-          changes: changes.length > 0 ? changes : undefined,
-          notes: rr?.status === 'resolved' ? rr.notes : undefined,
-          simulated: rr?.simulated || res.historyEntry?.simulated,
-        },
-      ]);
+      if (selectedBusRef.current !== busIndex) return;
+      setMessages((prev) => applyConsoleReplyToMessages(prev, busIndex, res));
     },
     [],
   );
@@ -739,7 +837,7 @@ export function useMixSession(): MixSessionController {
     [prefs.quickStepDb, submitChat],
   );
 
-  // Throttled live fader drag (~50ms) + single history commit on pointer-up
+  // Throttled live fader drag (~50ms); manual fader & master moves never create history/undo entries
   const lastDragSendMsRef = useRef<Record<string, number>>({});
 
   const dragFader = useCallback(
@@ -772,6 +870,7 @@ export function useMixSession(): MixSessionController {
           index: source.index,
           levelDb,
           commit: false,
+          origin: 'fader',
         });
       } else {
         sendWs({
@@ -875,8 +974,64 @@ export function useMixSession(): MixSessionController {
     [snapshot.sends, isDemoMode, persistDemo, sendWsAction],
   );
 
+  const dragMaster = useCallback(
+    (levelDb: number) => {
+      const busIndex = selectedBusRef.current;
+      const clamped = clampMusicianFaderLevelDb(levelDb);
+
+      setSnapshot((prev) => ({ ...prev, masterDb: clamped }));
+
+      const now = Date.now();
+      const last = lastDragSendMsRef.current['master'] ?? 0;
+      if (now - last < FADER_THROTTLE_MS) {
+        return;
+      }
+      lastDragSendMsRef.current['master'] = now;
+
+      if (isDemoMode) {
+        demoEngineRef.current!.setMaster(busIndex, { levelDb: clamped });
+      } else {
+        sendWs({
+          type: 'mix_set_master',
+          busIndex,
+          levelDb: clamped,
+        });
+      }
+    },
+    [isDemoMode, sendWs],
+  );
+
+  const commitMaster = useCallback(
+    async (levelDb: number) => {
+      const busIndex = selectedBusRef.current;
+      const clamped = clampMusicianFaderLevelDb(levelDb);
+      lastDragSendMsRef.current['master'] = Date.now();
+
+      setSnapshot((prev) => ({ ...prev, masterDb: clamped }));
+
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.setMaster(busIndex, { levelDb: clamped });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        persistDemo();
+        return;
+      }
+
+      const res = await sendWsAction((requestId) => ({
+        type: 'mix_set_master',
+        requestId,
+        busIndex,
+        levelDb: clamped,
+      }));
+      if (res.snapshot && selectedBusRef.current === busIndex) {
+        setSnapshot(res.snapshot);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
   const undoEntry = useCallback(
     async (rollbackId: string) => {
+      if (!rollbackId) return;
       const busIndex = selectedBusRef.current;
       setBusy(true);
       try {
@@ -894,19 +1049,8 @@ export function useMixSession(): MixSessionController {
             rollbackId,
           }));
         }
-        if (res.ok && res.historyEntry) {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `con-undo-${Date.now().toString(36)}`,
-              role: 'console',
-              timestamp: new Date().toISOString(),
-              busIndex,
-              text: `Undone on Bus ${busIndex}:`,
-              changes: res.historyEntry!.changes,
-            },
-          ]);
-        }
+        if (selectedBusRef.current !== busIndex) return;
+        setMessages((prev) => applyUndoResultToMessages(prev, busIndex, rollbackId, res));
       } finally {
         setBusy(false);
       }
@@ -931,6 +1075,7 @@ export function useMixSession(): MixSessionController {
           busIndex,
         }));
       }
+      if (selectedBusRef.current !== busIndex) return;
       if (res.ok) {
         setMessages((prev) => [
           ...prev,
@@ -944,6 +1089,9 @@ export function useMixSession(): MixSessionController {
                 ? `Reset Bus ${busIndex} to start of session (${res.historyEntry.changes.length} send${res.historyEntry.changes.length === 1 ? '' : 's'} restored):`
                 : `Bus ${busIndex} is already at start-of-session levels (${formatMixDb(snapshot.masterDb)} master).`,
             changes: res.historyEntry?.changes.slice(0, 8),
+            ...(res.historyEntry && res.historyEntry.changes.length > 0
+              ? { rollbackId: res.historyEntry.rollbackId, undone: false }
+              : {}),
           },
         ]);
       }
@@ -1032,6 +1180,8 @@ export function useMixSession(): MixSessionController {
     dragFader,
     commitFader,
     toggleSendOn,
+    dragMaster,
+    commitMaster,
     undoEntry,
     resetToSessionStart,
     setMeMappingOverride,

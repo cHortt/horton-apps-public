@@ -18,8 +18,12 @@ import {
   MIX_MAX_BUS_INDEX,
   MIX_MAX_CH_INDEX,
   MIX_MIN_LEVEL_DB,
+  buildMusicianMasterPath,
   buildMusicianSendPath,
+  clampMusicianFaderLevelDb,
   isValidBusIndex,
+  validateMusicianMasterPath,
+  validateMusicianMasterWrite,
   validateMusicianPath,
   validateMusicianWrite,
 } from '../../src/mix/sandbox';
@@ -287,7 +291,9 @@ export class MusicianMixService {
   ): MixBusSnapshot {
     const ae = handle.getAeData();
     const rawBus = asRecord(asRecord(ae?.bus)?.[String(busIndex)]);
-    const masterDb = roundDb(asNumber(rawBus?.fdr, 0));
+    const masterRaw =
+      handle.getParameterValue(`bus.${busIndex}.fdr`) ?? rawBus?.fdr;
+    const masterDb = roundDb(asNumber(masterRaw, 0));
     const sends: Record<string, MixSendState> = {};
 
     const readSends = (kind: MixSourceKind, count: number) => {
@@ -517,6 +523,9 @@ export class MusicianMixService {
     const sourceId = `${input.kind}:${input.index}`;
     const src = sourcesById.get(sourceId);
 
+    const origin = input.origin ?? 'fader';
+    const shouldLogHistory = input.commit !== false && origin !== 'fader';
+
     const writes: Array<{ path: string; value: number | boolean }> = [];
     const mixChanges: MixChangeSummary[] = [];
     const auditChanges: BridgeAuditChange[] = [];
@@ -562,7 +571,7 @@ export class MusicianMixService {
 
       writes.push({ path: check.parsed.normalizedPath, value: targetLvl });
 
-      if (input.commit !== false && Math.abs(logBefore - targetLvl) >= 0.05) {
+      if (shouldLogHistory && Math.abs(logBefore - targetLvl) >= 0.05) {
         const sourceName = src?.name ?? `${input.kind.toUpperCase()} ${input.index}`;
         const summary = `${sourceName} → Bus ${busIndex} ${formatMixDb(logBefore)} → ${formatMixDb(targetLvl)}`;
         mixChanges.push({
@@ -617,7 +626,7 @@ export class MusicianMixService {
       const liveBefore = asBoolean(handle.getParameterValue(path), false);
       writes.push({ path: check.parsed.normalizedPath, value: input.on });
 
-      if (input.commit !== false && liveBefore !== input.on) {
+      if (shouldLogHistory && liveBefore !== input.on) {
         const sourceName = src?.name ?? `${input.kind.toUpperCase()} ${input.index}`;
         const summary = `${sourceName} → Bus ${busIndex} ${input.on ? 'ON' : 'OFF'}`;
         mixChanges.push({
@@ -663,15 +672,10 @@ export class MusicianMixService {
     }
 
     let historyEntry: MixHistoryEntry | undefined;
-    if (input.commit !== false && auditChanges.length > 0) {
-      const origin = input.origin ?? 'fader';
+    if (shouldLogHistory && auditChanges.length > 0) {
       const actionName =
-        origin === 'quick-action'
-          ? 'musician.quick_action'
-          : origin === 'chat'
-            ? 'musician.chat'
-            : 'musician.fader';
-      const requestText = input.requestText?.trim() || (origin === 'fader' ? 'Manual fader' : auditChanges[0].summary);
+        origin === 'quick-action' ? 'musician.quick_action' : 'musician.chat';
+      const requestText = input.requestText?.trim() || auditChanges[0].summary;
       const summary = mixChanges
         .map((c) =>
           c.param === 'lvl'
@@ -710,6 +714,113 @@ export class MusicianMixService {
       status: 200,
       busIndex,
       historyEntry,
+      snapshot,
+      history,
+    };
+  }
+
+  /**
+   * Manual bus master fader write (`bus.<busIndex>.fdr`) for Live Fader Mixer.
+   * Bus-scoped only, Monitor Console only, clamped to -90..+3 dB (or -∞),
+   * and NEVER logged to undo/history or exposed to chat/Quick Actions.
+   */
+  async setMaster(
+    busIndex: number,
+    input: {
+      levelDb: number;
+      /** Optional raw path rejected if outside bus.<busIndex>.fdr sandbox */
+      path?: string;
+    },
+  ): Promise<MixActionResponse & { status: number }> {
+    if (!isValidBusIndex(busIndex)) {
+      return {
+        ok: false,
+        status: 400,
+        busIndex,
+        code: 'INVALID_BUS',
+        error: `busIndex must be an integer between 1 and ${MIX_MAX_BUS_INDEX}.`,
+      };
+    }
+
+    const ready = this.checkWriteAllowed();
+    if (!ready.ok) {
+      return {
+        ok: false,
+        status: ready.status,
+        busIndex,
+        code: ready.code,
+        error: ready.error,
+      };
+    }
+    const handle = ready.handle;
+
+    if (typeof input.path === 'string') {
+      const rawCheck = validateMusicianMasterPath(input.path, busIndex);
+      if (!rawCheck.ok) {
+        return {
+          ok: false,
+          status: 403,
+          busIndex,
+          code: rawCheck.code,
+          error: rawCheck.error,
+        };
+      }
+    }
+
+    if (typeof input.levelDb !== 'number' || !Number.isFinite(input.levelDb)) {
+      return {
+        ok: false,
+        status: 400,
+        busIndex,
+        code: 'INVALID_VALUE',
+        error: 'Provide a finite numeric levelDb for bus master gain.',
+      };
+    }
+
+    // Ensure session start baseline is captured before first write on this bus
+    this.readBusSnapshot(handle, busIndex);
+
+    const targetLvl = clampMusicianFaderLevelDb(input.levelDb);
+    const path = buildMusicianMasterPath(busIndex);
+    const check = validateMusicianMasterWrite(path, targetLvl, busIndex, {
+      consoleRole: handle.role,
+      consoleNodeId: handle.consoleNodeId,
+    });
+    if (!check.ok) {
+      return {
+        ok: false,
+        status: 403,
+        busIndex,
+        code: check.code,
+        error: check.error,
+      };
+    }
+
+    const writeRes = await handle.writeParametersAndConfirm([
+      { path: check.parsed.normalizedPath, value: targetLvl },
+    ]);
+    if (!writeRes.ok) {
+      return {
+        ok: false,
+        status: 502,
+        busIndex,
+        code: 'WRITE_FAILED',
+        error: `Monitor Console master write failed: ${writeRes.error}`,
+      };
+    }
+
+    const sources = this.extractSources(handle.getAeData());
+    const sourcesById = new Map(sources.map((s) => [s.id, s]));
+    const snapshot = this.readBusSnapshot(handle, busIndex);
+    const history = this.adapter.auditLog
+      .getRecentForBus(busIndex, 80)
+      .map((e) => this.toMixHistoryEntry(e, sourcesById));
+    this.adapter.onBusUpdated?.(busIndex, snapshot, undefined);
+
+    return {
+      ok: true,
+      status: 200,
+      busIndex,
       snapshot,
       history,
     };
@@ -793,7 +904,12 @@ export class MusicianMixService {
     if (resolveResult.actions.some((a) => a.type === 'undo')) {
       const recent = this.adapter.auditLog.getRecentForBus(busIndex, 60);
       const latest = recent.find(
-        (e) => !e.undoneBy && e.action !== 'musician.undo' && e.changes.length > 0,
+        (e) =>
+          !e.undoneBy &&
+          e.action !== 'musician.undo' &&
+          e.action !== 'musician.fader' &&
+          e.musicianMeta?.origin !== 'fader' &&
+          e.changes.length > 0,
       );
       if (!latest) {
         return {
@@ -1004,7 +1120,13 @@ export class MusicianMixService {
     const handle = ready.handle;
 
     const target = this.adapter.auditLog.findByRollbackId(rollbackId?.trim() ?? '');
-    if (!target || target.actor !== 'musician' || target.busIndex !== busIndex) {
+    if (
+      !target ||
+      target.actor !== 'musician' ||
+      target.busIndex !== busIndex ||
+      target.action === 'musician.fader' ||
+      target.musicianMeta?.origin === 'fader'
+    ) {
       return {
         ok: false,
         status: 404,

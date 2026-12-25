@@ -67,16 +67,17 @@ All `/api/v1/*` and `/mcp` routes require `Authorization: Bearer <credential>` (
 
 The Bridge Host also serves the dark OLED musicians' IEM app at `http://<bridge-host>:8765/mix/` (with `?bus=N` deep links and offline Demo Mode at `/mix/?demo=1`, also hosted statically on GitHub Pages under `wing-rig/mix/?demo=1`).
 
-- **Safety & Sandbox:** Musician endpoints target **only** the Monitor Console (never FOH) and enforce the server-side **Hard Per-Bus Sandbox Validator** allowing only `ch.<1..40>.send.<bus>.(lvl|on)` and `aux.<1..8>.send.<bus>.(lvl|on)` for the active bus.
+- **Safety & Sandbox:** Musician endpoints target **only** the Monitor Console (never FOH) and enforce the server-side **Hard Per-Bus Sandbox Validator** allowing `ch.<1..40>.send.<bus>.(lvl|on)` and `aux.<1..8>.send.<bus>.(lvl|on)` for sends, plus manual-only `bus.<bus>.fdr` (`-90..+3 dB` / `-∞`) for the active bus's master gain control.
 - **Availability:** Active during rehearsal and `service-lock` without PIN or `rehearsal` mode, while still blocked by `--read-only` / `WING_BRIDGE_READ_ONLY=1` and console `$syscfg.tcplock`. Musician endpoints can never change bridge control mode.
-- **Audit & Undo:** Chat, Quick Actions, manual faders (throttled ~50 ms while dragging, single `start → end` commit on release), Undo, and Reset to Session Start all write `actor: 'musician'` entries to the shared `audit.jsonl`.
+- **Audit & Undo:** Chat, Quick Actions, inline per-bubble Undo, and chat Reset to Session Start write `actor: 'musician'` entries to the shared `audit.jsonl`. Manual fader drags, send ON toggles, and manual bus master moves apply live without creating undo/history entries.
 
 | Endpoint / WS Message | Method / Direction | Purpose |
 |---|---|---|
 | `/api/mix/catalog` · `mix_get_catalog` | `GET` / WS | List 16 monitor buses and 48 sources (40 channels + 8 auxes) with names, icons, and WING `col` |
 | `/api/mix/bus/:busIndex` · `mix_get_bus` | `GET` / WS | Read one bus's 48 sends (`lvl` + `on`), master dB, and per-bus session history |
 | `/api/mix/bus/:busIndex/chat` · `mix_chat` | `POST` / WS | Resolve natural-language / Quick Action request via `MixIntentResolver` (`±6 dB` cap, `+3 dB` ear-safety ceiling) and apply |
-| `/api/mix/bus/:busIndex/send` · `mix_set_send` | `POST` / WS | Direct live fader / `ON` write (supports `commit: false` during drag and `commit: true` + `dragStartLevelDb` on release) |
+| `/api/mix/bus/:busIndex/send` · `mix_set_send` | `POST` / WS | Direct manual fader / `ON` write (applies live without creating undo/history entries for `origin: 'fader'`) |
+| `/api/mix/bus/:busIndex/master` · `mix_set_master` | `POST` / WS | Direct manual bus master fader write (`bus.<busIndex>.fdr`, clamped to `-90..+3 dB` / `-∞`, never logged to undo/history) |
 | `/api/mix/bus/:busIndex/undo` · `mix_undo` | `POST` / WS | Undo one history entry belonging strictly to `:busIndex` |
 | `/api/mix/bus/:busIndex/reset` · `mix_reset` | `POST` / WS | Reset `:busIndex` sends back to the captured session-start snapshot |
 

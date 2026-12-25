@@ -1159,6 +1159,34 @@ export class WingBridgeServer {
         break;
       }
 
+      case 'mix_set_master': {
+        const res = await this.musicianService.setMaster(msg.busIndex, {
+          levelDb: msg.levelDb,
+          path: msg.path,
+        });
+        if (msg.requestId) {
+          client.sendJson({
+            type: 'mix_action_result',
+            requestId: msg.requestId,
+            result: {
+              ok: res.ok,
+              busIndex: res.busIndex,
+              code: res.code,
+              error: res.error,
+              snapshot: res.snapshot,
+              history: res.history,
+            },
+          } satisfies BridgeServerMessage);
+        } else if (!res.ok) {
+          client.sendJson({
+            type: 'error',
+            code: res.code ?? 'MIX_WRITE_DENIED',
+            message: res.error ?? 'Musician bus master write rejected.',
+          } satisfies BridgeServerMessage);
+        }
+        break;
+      }
+
       case 'mix_chat': {
         const res = await this.musicianService.handleChat(msg.busIndex, {
           text: msg.text,
@@ -1619,8 +1647,8 @@ export class WingBridgeServer {
       return;
     }
 
-    // Match /api/mix/bus/:busIndex[/chat|/send|/undo|/reset]
-    const busMatch = /^\/api\/mix\/bus\/([1-9]\d*)(?:\/(chat|send|undo|reset))?$/.exec(
+    // Match /api/mix/bus/:busIndex[/chat|/send|/master|/undo|/reset]
+    const busMatch = /^\/api\/mix\/bus\/([1-9]\d*)(?:\/(chat|send|master|undo|reset))?$/.exec(
       reqUrl.pathname,
     );
     if (!busMatch) {
@@ -1707,6 +1735,15 @@ export class WingBridgeServer {
             ? (body.origin as MixOrigin)
             : 'fader',
         requestText: typeof body?.requestText === 'string' ? body.requestText : undefined,
+        path: typeof body?.path === 'string' ? body.path : undefined,
+      });
+      this.sendJsonResponse(res, result.status, result);
+      return;
+    }
+
+    if (subAction === 'master') {
+      const result = await this.musicianService.setMaster(busIndex, {
+        levelDb: typeof body?.levelDb === 'number' ? body.levelDb : Number.NaN,
         path: typeof body?.path === 'string' ? body.path : undefined,
       });
       this.sendJsonResponse(res, result.status, result);

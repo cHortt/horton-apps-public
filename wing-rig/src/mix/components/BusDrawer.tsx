@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Check, Settings, X } from 'lucide-react';
+import { Check, X } from 'lucide-react';
 import type { MixBusInfo, MixConnectionStatus } from '../types';
 import { getConnectionDotColor, getWingStageColor } from '../wingColors';
 import { WingStageIcon } from './WingStageIcon';
@@ -10,7 +10,6 @@ interface BusDrawerProps {
   activeBusIndex: number;
   connectionStatus: MixConnectionStatus;
   onSelectBus: (busIndex: number) => void;
-  onOpenOptions: () => void;
   onClose: () => void;
 }
 
@@ -28,11 +27,10 @@ function getConnectionFooterLabel(status: MixConnectionStatus): string {
 }
 
 /**
- * Slide-over left drawer titled "Select Your Mix".
+ * Slide-over Bus 1–16 picker titled "Select Your Mix" (opened from the top-center bus pill).
  * Contains strictly:
- *   - Full-height vertically scrollable list of all 16 buses (Bus 1-16)
- *   - Pinned bottom footer with connection status (left) and minimal Options gear icon button (right)
- * Explicitly excludes View Current Mix, Save as My Baseline, Reset, and Undo.
+ *   - Full-height vertically scrollable list of all 16 buses (Bus 1–16) with WING `col` colors
+ *   - Pinned bottom footer with connection status indicator
  */
 export function BusDrawer({
   open,
@@ -40,7 +38,6 @@ export function BusDrawer({
   activeBusIndex,
   connectionStatus,
   onSelectBus,
-  onOpenOptions,
   onClose,
 }: BusDrawerProps) {
   useEffect(() => {
@@ -91,6 +88,7 @@ export function BusDrawer({
               <button
                 key={bus.busIndex}
                 type="button"
+                aria-current={isActive ? 'true' : undefined}
                 onClick={() => {
                   onSelectBus(bus.busIndex);
                   onClose();
@@ -140,8 +138,8 @@ export function BusDrawer({
           })}
         </div>
 
-        {/* Pinned bottom footer: connection status (left) + minimal Options gear button (right) */}
-        <div className="flex items-center justify-between gap-3 border-t border-white/10 bg-black/80 px-4 py-3.5">
+        {/* Pinned bottom footer: connection status indicator */}
+        <div className="flex items-center gap-3 border-t border-white/10 bg-black/80 px-4 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
             <span
               aria-hidden="true"
@@ -155,19 +153,6 @@ export function BusDrawer({
               {getConnectionFooterLabel(connectionStatus)}
             </span>
           </div>
-
-          <button
-            type="button"
-            aria-label="Open Options"
-            title="Options"
-            onClick={() => {
-              onClose();
-              onOpenOptions();
-            }}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white active:scale-95 transition cursor-pointer"
-          >
-            <Settings className="h-4.5 w-4.5" />
-          </button>
         </div>
       </aside>
     </div>

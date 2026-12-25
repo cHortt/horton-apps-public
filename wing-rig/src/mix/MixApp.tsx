@@ -1,19 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
-  Menu,
   Mic,
   MicOff,
   SendHorizontal,
+  Settings,
   SlidersVertical,
   Sparkles,
+  Undo2,
   Zap,
 } from 'lucide-react';
-import { useMixSession } from './useMixSession';
+import { useMixSession, type MixSessionController } from './useMixSession';
 import { formatMixDb, getConnectionDotColor, getWingStageColor } from './wingColors';
 import { WingStageIcon } from './components/WingStageIcon';
 import { BusDrawer } from './components/BusDrawer';
-import { HistoryDrawer } from './components/HistoryDrawer';
 import { OptionsModal } from './components/OptionsModal';
 import { QuickActionsPopup } from './components/QuickActionsPopup';
 import { LiveFaderMixer } from './components/LiveFaderMixer';
@@ -40,9 +40,12 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 
 export function MixApp() {
   const session = useMixSession();
+  return <MixAppShell session={session} />;
+}
+
+export function MixAppShell({ session }: { session: MixSessionController }) {
   const [view, setView] = useState<'chat' | 'mixer'>('chat');
   const [busDrawerOpen, setBusDrawerOpen] = useState(false);
-  const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [quickActionsOpen, setQuickActionsOpen] = useState(false);
 
@@ -54,11 +57,34 @@ export function MixApp() {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const quickActionsAnchorRef = useRef<HTMLDivElement>(null);
+  const prevBusIndexRef = useRef(session.activeBusIndex);
+
+  const undoneRollbackIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of session.history) {
+      if (entry.undoneBy) {
+        set.add(entry.rollbackId);
+      }
+      if (entry.revertsRollbackId) {
+        set.add(entry.revertsRollbackId);
+      }
+    }
+    return set;
+  }, [session.history]);
 
   // Subscribe to meters only while Live Fader Mixer is visible
   useEffect(() => {
     session.setMetersActive(view === 'mixer');
   }, [view, session.setMetersActive]);
+
+  // Close Quick Actions pop-up and clear dictation hints whenever the active bus changes
+  useEffect(() => {
+    if (prevBusIndexRef.current !== session.activeBusIndex) {
+      prevBusIndexRef.current = session.activeBusIndex;
+      setQuickActionsOpen(false);
+      setDictationHint(null);
+    }
+  }, [session.activeBusIndex]);
 
   // Keep chat scrolled to latest bubble
   useEffect(() => {
@@ -177,26 +203,31 @@ export function MixApp() {
           effectiveMeSourceIds={session.effectiveMeSourceIds}
           hideUnusedChannels={session.prefs.hideUnusedChannels}
           onReturnToChat={() => setView('chat')}
-          onOpenHistory={() => setHistoryDrawerOpen(true)}
           onDragFader={session.dragFader}
           onCommitFader={session.commitFader}
           onToggleSendOn={session.toggleSendOn}
+          onDragMaster={session.dragMaster}
+          onCommitMaster={session.commitMaster}
         />
       ) : (
         <div className="mx-auto flex h-[100dvh] w-full max-w-2xl flex-col bg-black">
           {/* Chat View Top Bar */}
           <header className="relative flex shrink-0 items-center justify-between px-3.5 pt-3 pb-2.5">
-            {/* Top-left: hamburger icon -> 16-bus Select Your Mix drawer */}
+            {/* Top-left: plain gear icon -> Options modal directly */}
             <button
               type="button"
-              aria-label="Open Select Your Mix drawer"
-              onClick={() => setBusDrawerOpen(true)}
+              aria-label="Open Options"
+              title="Options"
+              onClick={() => {
+                setQuickActionsOpen(false);
+                setOptionsOpen(true);
+              }}
               className="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] text-zinc-200 backdrop-blur-md hover:bg-white/12 active:scale-95 transition cursor-pointer"
             >
-              <Menu className="h-5 w-5" />
+              <Settings className="h-5 w-5" />
             </button>
 
-            {/* Top-center: active bus icon tinted in bus col ABOVE tappable History pill */}
+            {/* Top-center: active bus icon tinted in bus col ABOVE tappable Bus 1–16 picker pill */}
             <div className="flex flex-col items-center gap-1.5 min-w-0 px-2">
               <div
                 aria-hidden="true"
@@ -212,8 +243,13 @@ export function MixApp() {
               </div>
               <button
                 type="button"
-                aria-label="Open Session History"
-                onClick={() => setHistoryDrawerOpen(true)}
+                aria-label="Select Your Mix"
+                aria-haspopup="dialog"
+                aria-expanded={busDrawerOpen}
+                onClick={() => {
+                  setQuickActionsOpen(false);
+                  setBusDrawerOpen(true);
+                }}
                 style={{ borderColor: busColor.rim }}
                 className="inline-flex max-w-[230px] sm:max-w-[300px] items-center gap-2 rounded-full border bg-white/[0.05] px-3.5 py-1.5 text-sm font-medium text-white backdrop-blur-md hover:bg-white/10 active:scale-[0.98] transition cursor-pointer"
               >
@@ -319,6 +355,13 @@ export function MixApp() {
                   );
                 }
 
+                const hasInlineUndo = Boolean(
+                  msg.rollbackId && msg.changes && msg.changes.length > 0,
+                );
+                const isUndone = Boolean(
+                  msg.undone || (msg.rollbackId && undoneRollbackIds.has(msg.rollbackId)),
+                );
+
                 return (
                   <div key={msg.id} className="flex justify-start">
                     <div
@@ -386,6 +429,30 @@ export function MixApp() {
                           {msg.notes.map((n, i) => (
                             <p key={i}>{n}</p>
                           ))}
+                        </div>
+                      )}
+
+                      {/* Inline per-bubble Undo for mix-changing console replies */}
+                      {hasInlineUndo && (
+                        <div className="mt-2.5 flex items-center justify-end border-t border-white/8 pt-2">
+                          <button
+                            type="button"
+                            disabled={isUndone || session.busy}
+                            data-rollback-id={msg.rollbackId}
+                            onClick={() => {
+                              if (!isUndone && msg.rollbackId) {
+                                void session.undoEntry(msg.rollbackId);
+                              }
+                            }}
+                            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                              isUndone
+                                ? 'border-white/8 bg-white/[0.03] text-zinc-500 cursor-default'
+                                : 'border-white/15 bg-white/10 text-white hover:bg-white/20 active:scale-95 disabled:opacity-40 cursor-pointer'
+                            }`}
+                          >
+                            <Undo2 className="h-3.5 w-3.5" />
+                            <span>{isUndone ? 'Undone' : 'Undo'}</span>
+                          </button>
                         </div>
                       )}
 
@@ -511,29 +578,17 @@ export function MixApp() {
         </div>
       )}
 
-      {/* Left 16-bus slide-over drawer */}
+      {/* Bus 1–16 picker drawer (opened from top-center bus pill) */}
       <BusDrawer
         open={busDrawerOpen}
         buses={session.catalog.buses}
         activeBusIndex={session.activeBusIndex}
         connectionStatus={session.connectionStatus}
         onSelectBus={session.selectBus}
-        onOpenOptions={() => setOptionsOpen(true)}
         onClose={() => setBusDrawerOpen(false)}
       />
 
-      {/* Shared Session History & Undo drawer (Chat header pill + Mixer History icon) */}
-      <HistoryDrawer
-        open={historyDrawerOpen}
-        bus={session.activeBus}
-        history={session.history}
-        busy={session.busy}
-        onUndo={session.undoEntry}
-        onResetToSessionStart={session.resetToSessionStart}
-        onClose={() => setHistoryDrawerOpen(false)}
-      />
-
-      {/* Options modal behind drawer footer gear icon */}
+      {/* Options modal (opened directly from top-left gear button or Demo Mode banner) */}
       <OptionsModal
         open={optionsOpen}
         bus={session.activeBus}

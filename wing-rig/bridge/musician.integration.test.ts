@@ -179,7 +179,7 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     return { port, ws };
   }
 
-  it('writes strictly to selected monitor bus under service-lock, shares undo/reset across chat and faders, and isolates FOH & other buses', async () => {
+  it('writes strictly to selected monitor bus under service-lock, skips logging manual faders & bus master while supporting per-entry chat undo/reset, and isolates FOH & other buses', async () => {
     const dataDir = makeTmpDir();
     const { port, ws } = await startDualConsoleBridge({ readOnly: false, dataDir });
     const baseUrl = `http://127.0.0.1:${port}`;
@@ -275,7 +275,8 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     });
     expect(faderRejectRes.status).toBe(403);
 
-    // 5. Manual fader drag via WS: throttled commit=false + single commit=true entry
+    // 5. Manual fader drag & ON toggle via WS apply live WITHOUT creating rollback/history entries
+    const startCh2On = chatBody.snapshot!.sends['ch:2'].on;
     const startAfterChat = chatBody.snapshot!.sends['ch:2'].levelDb;
     ws.ws.send(
       JSON.stringify({
@@ -285,6 +286,7 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
         index: 2,
         levelDb: -6,
         commit: false,
+        origin: 'fader',
       }),
     );
     ws.ws.send(
@@ -308,30 +310,140 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     expect(faderMsg.type).toBe('mix_action_result');
     if (faderMsg.type === 'mix_action_result') {
       expect(faderMsg.result.ok).toBe(true);
-      expect(faderMsg.result.historyEntry?.origin).toBe('fader');
-      expect(faderMsg.result.historyEntry?.changes[0].before).toBe(startAfterChat);
-      expect(faderMsg.result.historyEntry?.changes[0].after).toBe(-4.5);
-
-      // Cross-bus undo MUST be rejected (Bus 4 cannot undo Bus 3's entry)
-      const badUndoRes = await fetch(`${baseUrl}/api/mix/bus/4/undo`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rollbackId: faderMsg.result.historyEntry!.rollbackId }),
-      });
-      expect(badUndoRes.status).toBe(404);
-
-      // Same-bus Undo restores ch:2 send level
-      const undoRes = await fetch(`${baseUrl}/api/mix/bus/3/undo`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rollbackId: faderMsg.result.historyEntry!.rollbackId }),
-      });
-      expect(undoRes.status).toBe(200);
-      const undoBody = (await undoRes.json()) as MixActionResponse;
-      expect(undoBody.snapshot!.sends['ch:2'].levelDb).toBe(startAfterChat);
+      expect(faderMsg.result.historyEntry).toBeUndefined();
+      expect(faderMsg.result.snapshot!.sends['ch:2'].levelDb).toBe(-4.5);
     }
 
-    // 6. Reset to Session Start restores Bus 3 back to ch1StartBus3
+    // Manual send ON/OFF toggle also creates no history entry
+    const toggleRes = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 2, on: !startCh2On, origin: 'fader', commit: true }),
+    });
+    expect(toggleRes.status).toBe(200);
+    const toggleBody = (await toggleRes.json()) as MixActionResponse;
+    expect(toggleBody.ok).toBe(true);
+    expect(toggleBody.historyEntry).toBeUndefined();
+    expect(toggleBody.snapshot!.sends['ch:2'].on).toBe(!startCh2On);
+
+    // 6. Manual bus master gain control via WS (mix_set_master) & HTTP (/master):
+    // updates snapshot.masterDb, clamps at +3 dB and -90 dB/-∞, isolates Bus 4, rejects forbidden paths, and logs NO history
+    const bus4MasterBefore = (
+      (await (await fetch(`${baseUrl}/api/mix/bus/4`)).json()) as { snapshot: MixBusSnapshot }
+    ).snapshot.masterDb;
+
+    ws.ws.send(
+      JSON.stringify({
+        type: 'mix_set_master',
+        requestId: 'req-master-1',
+        busIndex: 3,
+        levelDb: -2.5,
+      }),
+    );
+    const masterMsg = await ws.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'req-master-1',
+    );
+    expect(masterMsg.type).toBe('mix_action_result');
+    if (masterMsg.type === 'mix_action_result') {
+      expect(masterMsg.result.ok).toBe(true);
+      expect(masterMsg.result.historyEntry).toBeUndefined();
+      expect(masterMsg.result.snapshot!.masterDb).toBe(-2.5);
+    }
+
+    // Clamps above +3 dB ear-safety ceiling and below -90 dB (-∞)
+    const masterHighRes = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levelDb: 9 }),
+    });
+    expect(masterHighRes.status).toBe(200);
+    const masterHighBody = (await masterHighRes.json()) as MixActionResponse;
+    expect(masterHighBody.snapshot!.masterDb).toBe(3);
+    expect(masterHighBody.historyEntry).toBeUndefined();
+
+    const masterLowRes = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levelDb: -95 }),
+    });
+    expect(masterLowRes.status).toBe(200);
+    const masterLowBody = (await masterLowRes.json()) as MixActionResponse;
+    expect(masterLowBody.snapshot!.masterDb).toBe(-144);
+
+    // Bus 4 master untouched
+    const bus4MasterAfter = (
+      (await (await fetch(`${baseUrl}/api/mix/bus/4`)).json()) as { snapshot: MixBusSnapshot }
+    ).snapshot.masterDb;
+    expect(bus4MasterAfter).toBe(bus4MasterBefore);
+
+    // Reject cross-bus master path and forbidden paths
+    const badCrossMaster = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levelDb: -2, path: 'bus.4.fdr' }),
+    });
+    expect(badCrossMaster.status).toBe(403);
+
+    const badMainMaster = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levelDb: -2, path: 'main.1.fdr' }),
+    });
+    expect(badMainMaster.status).toBe(403);
+
+    // 7. Per-entry Undo via WS/HTTP: cross-bus undo rejected, and typed chat "undo" skips manual fader/master moves
+    // Cross-bus undo MUST be rejected (Bus 4 cannot undo Bus 3's chat entry)
+    const badUndoRes = await fetch(`${baseUrl}/api/mix/bus/4/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rollbackId: chatBody.historyEntry!.rollbackId }),
+    });
+    expect(badUndoRes.status).toBe(404);
+
+    // Second chat change on ch:3 so we can test both typed chat "undo" and specific per-entry WS mix_undo
+    const chat2Res = await fetch(`${baseUrl}/api/mix/bus/3/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'more ch 3' }),
+    });
+    expect(chat2Res.status).toBe(200);
+    const chat2Body = (await chat2Res.json()) as MixActionResponse;
+    expect(chat2Body.ok).toBe(true);
+    expect(chat2Body.historyEntry?.rollbackId).toBeDefined();
+
+    // Per-entry WS mix_undo targeting the EARLIER chatBody rollbackId restores ch:1 while leaving ch:2 (fader) and ch:3 (chat2) alone
+    ws.ws.send(
+      JSON.stringify({
+        type: 'mix_undo',
+        requestId: 'req-undo-chat1',
+        busIndex: 3,
+        rollbackId: chatBody.historyEntry!.rollbackId,
+      }),
+    );
+    const undoWsMsg = await ws.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'req-undo-chat1',
+    );
+    expect(undoWsMsg.type).toBe('mix_action_result');
+    if (undoWsMsg.type === 'mix_action_result') {
+      expect(undoWsMsg.result.ok).toBe(true);
+      expect(undoWsMsg.result.snapshot!.sends['ch:1'].levelDb).toBe(ch1StartBus3);
+      expect(undoWsMsg.result.snapshot!.sends['ch:2'].levelDb).toBe(-4.5);
+    }
+
+    // Typed chat "undo" skips manual fader/master moves and reverts chat2 (ch:3)
+    const chatUndoRes = await fetch(`${baseUrl}/api/mix/bus/3/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'undo' }),
+    });
+    expect(chatUndoRes.status).toBe(200);
+    const chatUndoBody = (await chatUndoRes.json()) as MixActionResponse;
+    expect(chatUndoBody.ok).toBe(true);
+    expect(chatUndoBody.historyEntry?.origin).toBe('undo');
+    expect(chatUndoBody.historyEntry?.revertsRollbackId).toBe(chat2Body.historyEntry!.rollbackId);
+    expect(chatUndoBody.snapshot!.sends['ch:2'].levelDb).toBe(-4.5);
+
+    // 8. Reset to Session Start restores Bus 3 sends back to initial session levels
     const resetRes = await fetch(`${baseUrl}/api/mix/bus/3/reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -341,19 +453,23 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     const resetBody = (await resetRes.json()) as MixActionResponse;
     expect(resetBody.ok).toBe(true);
     expect(resetBody.snapshot!.sends['ch:1'].levelDb).toBe(ch1StartBus3);
+    expect(resetBody.snapshot!.sends['ch:2'].levelDb).toBe(startAfterChat);
 
-    // 7. Audit log distinguishes musician entries without breaking /api/v1/audit
-    const auditRes = await fetch(`${baseUrl}/api/v1/audit?limit=20`, {
+    // 9. Audit log distinguishes musician entries and contains NO musician.fader entries
+    const auditRes = await fetch(`${baseUrl}/api/v1/audit?limit=30`, {
       headers: { Authorization: `Bearer ${SIMULATOR_DEV_BEARER}` },
     });
     expect(auditRes.status).toBe(200);
-    const auditData = (await auditRes.json()) as { entries: Array<{ actor: string; busIndex?: number }> };
+    const auditData = (await auditRes.json()) as {
+      entries: Array<{ actor: string; action: string; busIndex?: number }>;
+    };
     expect(auditData.entries.some((e) => e.actor === 'musician' && e.busIndex === 3)).toBe(true);
+    expect(auditData.entries.some((e) => e.action === 'musician.fader')).toBe(false);
 
     await ws.close();
   });
 
-  it('blocks musician writes when bridge is started with hard --read-only lock', async () => {
+  it('blocks musician writes (chat, send, and master) when bridge is started with hard --read-only lock', async () => {
     const { port, ws } = await startDualConsoleBridge({ readOnly: true });
     const baseUrl = `http://127.0.0.1:${port}`;
 
@@ -361,7 +477,7 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     const catRes = await fetch(`${baseUrl}/api/mix/catalog`);
     expect(catRes.status).toBe(200);
 
-    // Chat write & direct fader write are both rejected with 403 READ_ONLY_ENFORCED
+    // Chat write, direct fader write, and bus master write are all rejected with 403 READ_ONLY_ENFORCED
     const chatRes = await fetch(`${baseUrl}/api/mix/bus/3/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -377,6 +493,15 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
       body: JSON.stringify({ kind: 'ch', index: 1, levelDb: -5 }),
     });
     expect(sendRes.status).toBe(403);
+
+    const masterRes = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levelDb: -3 }),
+    });
+    expect(masterRes.status).toBe(403);
+    const masterBody = (await masterRes.json()) as MixActionResponse;
+    expect(masterBody.code).toBe('READ_ONLY_ENFORCED');
 
     await ws.close();
   });
