@@ -98,7 +98,7 @@ export function OptionsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pb-0 sm:pt-[max(1rem,env(safe-area-inset-top))] sm:pb-[max(1rem,env(safe-area-inset-bottom))] sm:pl-[max(1rem,env(safe-area-inset-left))] sm:pr-[max(1rem,env(safe-area-inset-right))] backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="Options"
@@ -106,7 +106,7 @@ export function OptionsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-t-3xl sm:rounded-3xl border border-white/12 bg-[#0a0a0e] shadow-2xl overflow-hidden">
+      <div className="flex max-h-[calc(90dvh-env(safe-area-inset-top))] w-full max-w-lg flex-col rounded-t-3xl sm:rounded-3xl border border-white/12 bg-[#0a0a0e] shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
           <div>
@@ -126,7 +126,7 @@ export function OptionsModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+        <div className="flex-1 overflow-y-auto px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] space-y-5">
           {/* 1. "Me" Channel Mapping */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">

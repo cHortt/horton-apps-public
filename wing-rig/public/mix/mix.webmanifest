@@ -1,0 +1,10 @@
+{
+  "name": "WING IEM Mix",
+  "short_name": "WING Mix",
+  "description": "Musicians' in-ear monitor mixer for Behringer WING — chat requests, Quick Actions, and live fader control.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000"
+}

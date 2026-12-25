@@ -58,3 +58,57 @@
     width: clamp(80px, calc((100vw - 110px) / 10.5), 102px);
   }
 }
+
+/* Bottom-sheet entrance animation (respects prefers-reduced-motion) */
+@keyframes mix-backdrop-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mix-sheet-slide-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.mix-sheet-backdrop {
+  animation: mix-backdrop-fade-in 180ms ease-out both;
+}
+
+/*
+ * fill-mode `backwards` (not `both`/`forwards`): once the slide-up finishes, the animation stops
+ * applying its final `transform: translateY(0)`, so the inline drag transform can move the sheet.
+ * A filled animation would otherwise override the inline style and freeze the sheet while dragging.
+ */
+.mix-sheet-panel {
+  animation: mix-sheet-slide-up 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  /* Snap-back after a swipe-down released below the dismiss threshold. */
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* After the entrance finishes (or a drag interrupts it) the slide-up is retired for good. */
+.mix-sheet-panel.mix-sheet-entered {
+  animation: none;
+}
+
+/* While the grab handle is being dragged: no entrance animation, no transition, 1:1 finger tracking. */
+.mix-sheet-panel.mix-sheet-dragging {
+  animation: none;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mix-sheet-backdrop,
+  .mix-sheet-panel {
+    animation: none;
+    transition: none;
+  }
+}
+
