@@ -1,8 +1,8 @@
 # WING Rig Visualizer — Live Console Control & LAN Bridge Architecture
 
-> **Status:** Design finalized · **Phase 1 & Phase 2 implemented** (Read-Only Live Sync, Ch 3 Metering, Kill-Switch Safety Modes, Persistent Audit/Undo, Tiered Live Writes & PIN-Armed Patch Studio Push)
+> **Status:** Design finalized · **Phase 1, Phase 2 & Phase 3 implemented** (Read-Only Live Sync, Ch 3 Metering, Kill-Switch Safety Modes, Persistent Audit/Undo, Tiered Live Writes, PIN-Armed Patch Studio Push, and Phase 3 `/mix` Musicians' IEM App with Offline Demo Mode)
 > **Protocol:** Behringer WING Native Binary Protocol (`TCP 2222` + `UDP 2222` discovery)
-> **Deployment:** Always-on LAN bridge (`wing-rig/bridge/`) serving `wing-rig` on local Wi-Fi/Ethernet, while GitHub Pages remains 100% static and offline-capable.
+> **Deployment:** Always-on LAN bridge (`wing-rig/bridge/`) serving `wing-rig` and `/mix/` on Stage Wi-Fi / local Ethernet, while GitHub Pages remains 100% static and offline-capable (including playable `/mix/?demo=1` Demo Mode).
 
 ---
 
@@ -14,7 +14,7 @@ WING Rig Visualizer extends from an offline `.snap` documentation and patching t
 |---|---|---|---|
 | **Phase 1** *(Complete)* | **Live Read-Only Mirror, Shared Booth Rig, Ch 3 Metering & Agent API/MCP** | **Disabled (Read-Only Default)** | LAN bridge (`wing-rig/bridge/`) discovers WING consoles via UDP `2222`, connects via Native TCP `2222`, syncs Layer 1 routing/labels/gains/`+48V`/mutes/faders/strips/buses/DCAs live into `RigDocument`, streams opt-in Channel 3 (`0xdf 0xd3`) peak+RMS meters to `ConsoleStripsView`, persists shared Layer 2 annotations on disk, and exposes bearer-authenticated `/api/v1/*` REST & Streamable HTTP `/mcp` diagnostic tools. |
 | **Phase 2** *(Complete)* | **Safety Modes (Kill Switch), Tiered Live Writes, Persistent Audit/Undo & Staged Push** | **Opt-In (`rehearsal` Mode Only) + PIN-Armed / `confirmToken`-Gated** | Three-state bridge safety modes (`read-only` default, `rehearsal`, `service-lock`, plus `--read-only` hard lock), persistent append-only `audit.jsonl` with 1-click Undo across restarts, Tier 1 bounded live mix controls (mute, `±6 dB` fader, bus sends, gate/dyn/insert bypass), Tier 2 staged preview + single-use 5-min `confirmToken` (`+48V`, preamp gain, large jumps, main/mtx/dca mutes, non-headamp-owner guard, and linked dual-console routing), Booth UI TopBar mode/kill-switch pill, and Activity Feed & Undo drawer. |
-| **Phase 3** *(Future)* | **Expanded Booth UI Mixing Controls** | **PIN-Armed (`rehearsal`)** | Optional direct booth UI fader/send strips with strict PIN-armed safety guardrails. |
+| **Phase 3** *(Complete)* | **Musicians' `/mix` IEM App, Per-Bus Sandbox & Offline Demo Mode** | **Monitor Console Bus Sends Only (active in `service-lock`; blocked by `--read-only`)** | Dark OLED stage web app at `/mix/` (chat + 2×2 Quick Actions + 16-bus drawer + shared Session History/Undo/Reset + responsive 48-channel WING-Q-style live fader mixer), Hard Per-Bus Sandbox Validator on Monitor Console sends only, pluggable `MixIntentResolver` (`LocalRuleResolver`, signed `WebhookLlmResolver` fallback, `LocalLlmResolver` slot), unified per-bus `audit.jsonl` rollback, and full offline/GitHub Pages Demo Mode (`wing-rig/mix/?demo=1`). |
 
 ---
 
@@ -175,6 +175,34 @@ Covers `+48V` phantom power (`io.in.<GRP>.<N>.vph`), preamp gain (`io.in.<GRP>.<
 ### 9.4 Private Remote Access via Tailscale Serve
 For private off-LAN diagnostic or rehearsal access over HTTPS without opening inbound firewall ports:
 1. Run `wing-bridge` with `WING_BRIDGE_AGENT_TOKEN` set (e.g., `export WING_BRIDGE_AGENT_TOKEN=$(openssl rand -hex 24)`) and `--host 127.0.0.1 --port 8765` (add `--read-only` for strictly read-only deployments).
-2. Publish privately to your tailnet with `tailscale serve --bg http://127.0.0.1:8765` (never `tailscale funnel`), exposing `https://wing-bridge.tailnet-example.ts.net/mcp` and `https://wing-bridge.tailnet-example.ts.net/api/v1/*` strictly to authorized tailnet peers holding the bearer credential.
+2. Publish privately to your tailnet with `tailscale serve --bg http://127.0.0.1:8765` (never `tailscale funnel`), exposing `/mcp` and `/api/v1/*` strictly to authorized tailnet peers holding the bearer credential.
+
+---
+
+## 10. Phase 3 — Musicians' `/mix` IEM App, Per-Bus Sandbox & Offline Demo Mode
+
+### 10.1 Dark OLED Stage App (`/mix/`)
+Served directly from the Bridge Host on Stage Wi-Fi (`http://<bridge-host>:8765/mix/`) and built as a static multi-page entry for GitHub Pages (`wing-rig/mix/` and `wing-rig/mix/?demo=1`):
+- **Free Bus Selection (No PIN):** Musicians select any of the 16 monitor buses (`Bus 1`–`Bus 16`) from the left slide-over **Select Your Mix** drawer or via `/mix/?bus=N` deep links. Selected bus and preferences persist under `localStorage` key `wing-rig:mix:prefs:v1`.
+- **Chat + 2×2 Quick Actions:** Musicians type or dictate requests (`Ask for a mix change...`) and receive channel-colored confirmations (`Done on Bus N:`) or inline ambiguity clarification chips (e.g. `"More guitar"` → `[Acoustic Gtr] [Electric Gtr 1] [All]`). The bottom-right bus-tinted ring opens a compact 2×2 **Quick Actions · Bus N** pop-up (`More/Less Me`, `More/Less Click`) following the configured `±1 / ±2 / ±3 dB` step size.
+- **Session History & Undo:** Tapping the top-center bus pill (or the History icon in the mixer) opens the shared **Session History** drawer, listing chat, Quick Action, and manual fader moves with per-entry **Undo** and pinned **Reset to Start of Session**.
+- **Responsive Live Fader Mixer (WING-Q-style):** Displays 4–5 vertical strips in portrait and 8+ strips in landscape across all 40 channels + 8 auxes (48 total), with WING `col` top bars, live dB readouts, vertical fader tracks, live green signal meters, subtle `ON` toggle pills, `"Me"` channel markers, and ~50 ms throttled drag updates that commit a single `start dB → end dB` history entry on pointer-up.
+- **Options Modal:** `"Me"` multi-channel override, Quick-Action step size (`±1 / ±2 / ±3 dB`), `Auto-send after dictation` (off by default), Connection & Sync (`Refresh Console Labels` / `Reconnect` / `Demo Mode` toggle), `Clear Chat Screen` (local bubbles only), and `Hide unused/unlabeled channels`.
+
+### 10.2 Offline / Demo Mode
+- Playable completely offline on GitHub Pages (`wing-rig/mix/` and `wing-rig/mix/?demo=1`) with zero network probes to any bridge.
+- Pre-populated with 16 generic stereo monitor buses and 48 sources (40 channels + 8 auxes, including unused/unlabeled strips), animated pre-fader meters, the real `LocalRuleResolver`, a clearly labeled simulated webhook fallback, live fader drags, and full per-bus Undo / Reset persisted under `wing-rig:mix:demo-state:v1`.
+- Automatically falls back to Demo Mode with a non-intrusive banner whenever no Bridge Host is reachable.
+
+### 10.3 Bridge Musician Endpoints, Hard Per-Bus Sandbox & Safety Guardrails
+- **Monitor Console Only:** Musician endpoints strictly target the Monitor Console and never the FOH console.
+- **Always Active in Rehearsal & Services:** Musician writes are **not** frozen by `service-lock` and do not require `rehearsal` mode or a PIN. The hard startup lock (`--read-only` / `WING_BRIDGE_READ_ONLY=1`) and console `$syscfg.tcplock` still block all writes, including musician writes. Musician endpoints can never change bridge control mode.
+- **Hard Per-Bus Sandbox Validator (`src/mix/sandbox.ts`):** Enforced server-side on every write. Permits **only** `ch.<1..40>.send.<bus>.(lvl|on)` and `aux.<1..8>.send.<bus>.(lvl|on)` for the musician's selected monitor bus. Rejects cross-bus writes, FOH/main/matrix/DCA, routing, preamps, EQ/dynamics, channel faders, and bus masters.
+- **Pluggable `MixIntentResolver`:**
+  1. `LocalRuleResolver` (`src/mix/resolver.ts`): aliases, stereo pairs, `±1 / ±2 / ±4 dB` steps, hard **`±6 dB` per-request cap**, **`+3 dB` ear-safety ceiling**, mute/unmute, ambiguity prompts, undo, and reset.
+  2. `LocalLlmResolver`: future local-model slot behind the same interface.
+  3. `WebhookLlmResolver` (`bridge/api/webhookResolver.ts`): optional HMAC-SHA256 signed webhook fallback configured strictly via `WING_MIX_WEBHOOK_URL` and `WING_MIX_WEBHOOK_SECRET` environment variables (never committed). All returned actions pass through the same `±6 dB` cap, `+3 dB` ceiling, and Hard Per-Bus Sandbox Validator.
+- **Unified Audit & Rollback (`audit.jsonl`):** Chat, Quick Actions, manual faders, Undo, and Reset append `actor: 'musician'` entries tagged with `busIndex` into the shared `audit.jsonl` store, visible in the Booth Activity Feed without breaking existing Agent/Booth UI Undo.
+
 
 

@@ -41,11 +41,13 @@ import {
   type Tier2StageInput,
 } from './api/writeService';
 import { handleMcpStreamableHttpRequest } from './api/mcpHandler';
+import { MusicianMixService } from './api/musicianService';
 import { AuditLogStore } from './store/auditLog';
 import { BridgeStore } from './store/bridgeStore';
 import { MockWingServer } from './simulator/mockWingServer';
+import type { MixIntentResolver, MixOrigin, MixSourceKind } from '../src/mix/types';
 
-export const BRIDGE_VERSION = '0.4.0-phase2-tiered-writes';
+export const BRIDGE_VERSION = '0.5.0-phase3-mix';
 const MAX_RECENT_CHANGES = 60;
 const MAX_ROLLBACK_RECORDS = 20;
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB safety limit for /api/v1 & /mcp POST bodies
@@ -88,6 +90,12 @@ export interface WingBridgeServerOptions {
   skipBroadcastDiscovery?: boolean;
   /** Discovery poll interval in ms (0 disables periodic discovery) */
   discoveryIntervalMs?: number;
+  /** Optional private signed webhook fallback URL for Phase 3 /mix (never committed) */
+  mixWebhookUrl?: string;
+  /** Optional HMAC-SHA256 signing secret for /mix webhook fallback (never committed) */
+  mixWebhookSecret?: string;
+  /** Optional custom MixIntentResolver chain (for tests or custom LocalLlmResolver injection) */
+  mixResolvers?: MixIntentResolver[];
 }
 
 interface ManagedConsoleRuntime {
@@ -151,6 +159,7 @@ export class WingBridgeServer {
   readonly agentAuth: AgentAuthManager;
   readonly agentService: AgentReadOnlyService;
   readonly writeService: BridgeWriteService;
+  readonly musicianService: MusicianMixService;
   private readonly wsServer: MinimalWsServer;
   private httpServer: http.Server | null = null;
   private actualPort = 0;
@@ -263,6 +272,30 @@ export class WingBridgeServer {
       sampleConsoleMeters: (opts) => this.sampleConsoleMeters(opts),
     });
 
+    this.musicianService = new MusicianMixService({
+      isReadOnlyEnforced: () => this.readOnlyEnforced,
+      getBridgeMode: () => this.mode,
+      getControlMode: () => this.writeService.getControlMode(),
+      getMonitorConsoleHandle: () => this.resolveMonitorConsoleHandle(),
+      auditLog: this.auditLog,
+      resolvers: options.mixResolvers,
+      webhookUrl: options.mixWebhookUrl,
+      webhookSecret: options.mixWebhookSecret,
+      onAuditEntryAppended: (entry) => {
+        this.broadcast({ type: 'audit_entry', entry });
+        this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
+        this.broadcastHealth();
+      },
+      onBusUpdated: (busIndex, snapshot, historyEntry) => {
+        this.broadcast({
+          type: 'mix_bus_updated',
+          busIndex,
+          snapshot,
+          ...(historyEntry ? { historyEntry } : {}),
+        });
+      },
+    });
+
     if (options.simulators) {
       for (const sim of options.simulators) {
         this.simulatorsByNodeId.set(sim.consoleNodeId, sim.server);
@@ -285,6 +318,33 @@ export class WingBridgeServer {
 
   get port(): number {
     return this.actualPort;
+  }
+
+  /**
+   * Resolves the bound Monitor Console strictly (never FOH).
+   */
+  private resolveMonitorConsoleHandle() {
+    const all = Array.from(this.runtimes.values()).filter(
+      (rt) =>
+        rt.binding.role !== 'foh' && !/(^|[-_])foh($|[-_])/i.test(rt.binding.consoleNodeId),
+    );
+    const chosen =
+      all.find((rt) => rt.binding.role === 'stage' || rt.binding.consoleNodeId === 'stage-wing') ??
+      all[0];
+    if (!chosen || !chosen.client) return undefined;
+    const client = chosen.client;
+    return {
+      consoleNodeId: chosen.binding.consoleNodeId,
+      consoleName: 'Monitor Console',
+      role: chosen.binding.role,
+      state: chosen.status.state,
+      isSynced: client.isSynced,
+      isTcpLocked: client.isTcpLocked,
+      getAeData: () => client.getAeData(),
+      getParameterValue: (p: string) => client.getParameterValue(p),
+      writeParametersAndConfirm: (writes: Array<{ path: string; value: string | number | boolean }>) =>
+        client.writeParametersAndConfirm(writes),
+    };
   }
 
   getHealth(): LiveBridgeHealth {
@@ -1026,6 +1086,139 @@ export class WingBridgeServer {
         break;
       }
 
+      case 'mix_get_catalog': {
+        const res = this.musicianService.getCatalog();
+        if (!res.ok) {
+          client.sendJson({
+            type: 'error',
+            code: res.code,
+            message: res.error,
+          } satisfies BridgeServerMessage);
+          return;
+        }
+        client.sendJson({
+          type: 'mix_catalog',
+          requestId: msg.requestId,
+          catalog: res.catalog,
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
+      case 'mix_get_bus': {
+        const res = this.musicianService.getBusState(msg.busIndex);
+        if (!res.ok) {
+          client.sendJson({
+            type: 'error',
+            code: res.code,
+            message: res.error,
+          } satisfies BridgeServerMessage);
+          return;
+        }
+        client.sendJson({
+          type: 'mix_bus_state',
+          requestId: msg.requestId,
+          busIndex: msg.busIndex,
+          snapshot: res.snapshot,
+          history: res.history,
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
+      case 'mix_set_send': {
+        const res = await this.musicianService.setSend(msg.busIndex, {
+          kind: msg.kind,
+          index: msg.index,
+          levelDb: msg.levelDb,
+          on: msg.on,
+          commit: msg.commit,
+          dragStartLevelDb: msg.dragStartLevelDb,
+          origin: msg.origin,
+          requestText: msg.requestText,
+        });
+        if (msg.requestId) {
+          client.sendJson({
+            type: 'mix_action_result',
+            requestId: msg.requestId,
+            result: {
+              ok: res.ok,
+              busIndex: res.busIndex,
+              code: res.code,
+              error: res.error,
+              historyEntry: res.historyEntry,
+              snapshot: res.snapshot,
+              history: res.history,
+            },
+          } satisfies BridgeServerMessage);
+        } else if (!res.ok) {
+          client.sendJson({
+            type: 'error',
+            code: res.code ?? 'MIX_WRITE_DENIED',
+            message: res.error ?? 'Musician send write rejected.',
+          } satisfies BridgeServerMessage);
+        }
+        break;
+      }
+
+      case 'mix_chat': {
+        const res = await this.musicianService.handleChat(msg.busIndex, {
+          text: msg.text,
+          meSourceIds: msg.meSourceIds,
+          stepSizeDb: msg.stepSizeDb,
+          origin: msg.origin,
+        });
+        client.sendJson({
+          type: 'mix_action_result',
+          requestId: msg.requestId,
+          result: {
+            ok: res.ok,
+            busIndex: res.busIndex,
+            code: res.code,
+            error: res.error,
+            resolveResult: res.resolveResult,
+            historyEntry: res.historyEntry,
+            snapshot: res.snapshot,
+            history: res.history,
+          },
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
+      case 'mix_undo': {
+        const res = await this.musicianService.undoBusAction(msg.busIndex, msg.rollbackId);
+        client.sendJson({
+          type: 'mix_action_result',
+          requestId: msg.requestId,
+          result: {
+            ok: res.ok,
+            busIndex: res.busIndex,
+            code: res.code,
+            error: res.error,
+            historyEntry: res.historyEntry,
+            snapshot: res.snapshot,
+            history: res.history,
+          },
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
+      case 'mix_reset': {
+        const res = await this.musicianService.resetBusToSessionStart(msg.busIndex);
+        client.sendJson({
+          type: 'mix_action_result',
+          requestId: msg.requestId,
+          result: {
+            ok: res.ok,
+            busIndex: res.busIndex,
+            code: res.code,
+            error: res.error,
+            historyEntry: res.historyEntry,
+            snapshot: res.snapshot,
+            history: res.history,
+          },
+        } satisfies BridgeServerMessage);
+        break;
+      }
+
       case 'bind_console': {
         this.store.upsertBinding(msg.binding);
         this.reconcileBindings();
@@ -1296,6 +1489,12 @@ export class WingBridgeServer {
       return;
     }
 
+    // Phase 3 Musician /mix REST endpoints (free bus selection, no PIN, Monitor Console per-bus sandbox only)
+    if (reqUrl.pathname.startsWith('/api/mix/')) {
+      await this.handleMusicianRoute(req, res, reqUrl, method);
+      return;
+    }
+
     // Authenticated Agent REST API (/api/v1/*) and Streamable HTTP MCP (/mcp)
     const isAgentApi = reqUrl.pathname.startsWith('/api/v1/');
     const isMcp = reqUrl.pathname === '/mcp';
@@ -1344,6 +1543,7 @@ export class WingBridgeServer {
       res.end(
         `WING Rig LAN Bridge (${BRIDGE_VERSION}) running.\n` +
           `WebSocket: ws://<host>:${this.actualPort}/ws\n` +
+          `Musicians IEM App: http://<host>:${this.actualPort}/mix/\n` +
           `Health: http://<host>:${this.actualPort}/api/health\n` +
           `Control Mode: ${this.writeService.getControlMode()} (readOnlyEnforced=${this.readOnlyEnforced})\n` +
           `Agent REST API (Bearer auth): http://<host>:${this.actualPort}/api/v1/health\n` +
@@ -1353,9 +1553,21 @@ export class WingBridgeServer {
       return;
     }
 
-    const safeRel = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.replace(/^\/+/, '');
-    const resolved = path.resolve(this.distDir, safeRel);
+    // Redirect /mix -> /mix/ preserving query parameters (?bus=N, ?demo=1) so relative ../assets/* paths resolve identically
+    if (reqUrl.pathname === '/mix') {
+      res.writeHead(302, { Location: `/mix/${reqUrl.search}` });
+      res.end();
+      return;
+    }
+
     const rootResolved = path.resolve(this.distDir);
+    const safeRel =
+      reqUrl.pathname === '/'
+        ? 'index.html'
+        : reqUrl.pathname === '/mix/'
+          ? 'mix/index.html'
+          : reqUrl.pathname.replace(/^\/+/, '');
+    const resolved = path.resolve(this.distDir, safeRel);
 
     if (!resolved.startsWith(rootResolved)) {
       res.writeHead(403);
@@ -1363,10 +1575,14 @@ export class WingBridgeServer {
       return;
     }
 
-    const filePath =
-      fs.existsSync(resolved) && fs.statSync(resolved).isFile()
-        ? resolved
-        : path.join(rootResolved, 'index.html');
+    let filePath: string;
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      filePath = resolved;
+    } else if (reqUrl.pathname.startsWith('/mix/')) {
+      filePath = path.join(rootResolved, 'mix', 'index.html');
+    } else {
+      filePath = path.join(rootResolved, 'index.html');
+    }
 
     if (!fs.existsSync(filePath)) {
       res.writeHead(404);
@@ -1377,6 +1593,140 @@ export class WingBridgeServer {
     const ext = path.extname(filePath).toLowerCase();
     res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream' });
     fs.createReadStream(filePath).pipe(res);
+  }
+
+  private async handleMusicianRoute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    reqUrl: URL,
+    method: string,
+  ): Promise<void> {
+    if (reqUrl.pathname === '/api/mix/catalog') {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { ok: false, error: 'Use GET.' });
+        return;
+      }
+      const catalogRes = this.musicianService.getCatalog();
+      if (!catalogRes.ok) {
+        this.sendJsonResponse(res, catalogRes.status, {
+          ok: false,
+          code: catalogRes.code,
+          error: catalogRes.error,
+        });
+        return;
+      }
+      this.sendJsonResponse(res, 200, { ok: true, catalog: catalogRes.catalog });
+      return;
+    }
+
+    // Match /api/mix/bus/:busIndex[/chat|/send|/undo|/reset]
+    const busMatch = /^\/api\/mix\/bus\/([1-9]\d*)(?:\/(chat|send|undo|reset))?$/.exec(
+      reqUrl.pathname,
+    );
+    if (!busMatch) {
+      this.sendJsonResponse(res, 404, {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: `Unknown musician endpoint: ${reqUrl.pathname}`,
+      });
+      return;
+    }
+
+    const busIndex = Number.parseInt(busMatch[1], 10);
+    const subAction = busMatch[2];
+
+    if (!subAction) {
+      if (method !== 'GET') {
+        this.sendJsonResponse(res, 405, { ok: false, error: 'Use GET.' });
+        return;
+      }
+      const busRes = this.musicianService.getBusState(busIndex);
+      if (!busRes.ok) {
+        this.sendJsonResponse(res, busRes.status, {
+          ok: false,
+          code: busRes.code,
+          error: busRes.error,
+        });
+        return;
+      }
+      this.sendJsonResponse(res, 200, {
+        ok: true,
+        busIndex,
+        snapshot: busRes.snapshot,
+        history: busRes.history,
+      });
+      return;
+    }
+
+    if (method !== 'POST') {
+      this.sendJsonResponse(res, 405, { ok: false, error: 'Use POST.' });
+      return;
+    }
+
+    let body: Record<string, unknown> | undefined;
+    try {
+      body = (await readJsonBody(req)) as Record<string, unknown> | undefined;
+    } catch (err) {
+      this.sendJsonResponse(res, 400, {
+        ok: false,
+        code: 'INVALID_JSON',
+        error: err instanceof Error ? err.message : 'Invalid JSON body.',
+      });
+      return;
+    }
+
+    if (subAction === 'chat') {
+      const result = await this.musicianService.handleChat(busIndex, {
+        text: typeof body?.text === 'string' ? body.text : '',
+        meSourceIds: Array.isArray(body?.meSourceIds)
+          ? body.meSourceIds.filter((s): s is string => typeof s === 'string')
+          : undefined,
+        stepSizeDb: typeof body?.stepSizeDb === 'number' ? body.stepSizeDb : undefined,
+        origin:
+          body?.origin === 'quick-action' || body?.origin === 'chat'
+            ? (body.origin as MixOrigin)
+            : 'chat',
+      });
+      this.sendJsonResponse(res, result.status, result);
+      return;
+    }
+
+    if (subAction === 'send') {
+      const result = await this.musicianService.setSend(busIndex, {
+        kind: body?.kind as MixSourceKind,
+        index: typeof body?.index === 'number' ? body.index : -1,
+        levelDb: typeof body?.levelDb === 'number' ? body.levelDb : undefined,
+        on: typeof body?.on === 'boolean' ? body.on : undefined,
+        commit: typeof body?.commit === 'boolean' ? body.commit : undefined,
+        dragStartLevelDb:
+          typeof body?.dragStartLevelDb === 'number' ? body.dragStartLevelDb : undefined,
+        origin:
+          body?.origin === 'chat' ||
+          body?.origin === 'quick-action' ||
+          body?.origin === 'fader'
+            ? (body.origin as MixOrigin)
+            : 'fader',
+        requestText: typeof body?.requestText === 'string' ? body.requestText : undefined,
+        path: typeof body?.path === 'string' ? body.path : undefined,
+      });
+      this.sendJsonResponse(res, result.status, result);
+      return;
+    }
+
+    if (subAction === 'undo') {
+      const result = await this.musicianService.undoBusAction(
+        busIndex,
+        typeof body?.rollbackId === 'string' ? body.rollbackId : '',
+      );
+      this.sendJsonResponse(res, result.status, result);
+      return;
+    }
+
+    if (subAction === 'reset') {
+      const result = await this.musicianService.resetBusToSessionStart(busIndex);
+      this.sendJsonResponse(res, result.status, result);
+      return;
+    }
   }
 
   private async handleAgentV1Route(
@@ -1870,6 +2220,7 @@ async function runCli(): Promise<void> {
     `[wing-bridge] Listening on http://${displayHost}:${started.port} (mode=${simMode ? 'simulator' : 'live'}, controlMode=${bridge.writeService.getControlMode()}, readOnlyEnforced=${readOnlyFlag})`,
   );
   console.log(`[wing-bridge] WebSocket endpoint: ws://${displayHost}:${started.port}/ws`);
+  console.log(`[wing-bridge] Musicians IEM app:  http://${displayHost}:${started.port}/mix/`);
   console.log(`[wing-bridge] Health endpoint:    http://${displayHost}:${started.port}/api/health`);
   console.log(
     `[wing-bridge] Agent REST API:     http://${displayHost}:${started.port}/api/v1/{health,rig,meters,diagnose,mode,audit,undo,tier1/*,tier2/*}`,

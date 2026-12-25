@@ -7,6 +7,7 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  Headphones,
   KeyRound,
   Lock,
   Moon,
@@ -523,6 +524,15 @@ export function TopBar({
                   <span>{view === 'strips' ? 'Back to Schematic' : 'Console Strips'}</span>
                 </button>
 
+                <a
+                  href="./mix/?demo=1"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800/70"
+                >
+                  <Headphones className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                  <span>IEM Mix App (/mix)</span>
+                </a>
+
                 {!lockedReadOnly && (
                   <>
                     <button
@@ -910,6 +920,15 @@ export function TopBar({
             <Sliders className="w-3.5 h-3.5" />
             <span>{view === 'strips' ? 'Schematic' : 'Strips'}</span>
           </button>
+
+          <a
+            href="./mix/?demo=1"
+            title="Open Phase 3 /mix Musicians' IEM App (works offline in Demo Mode)"
+            className="inline-flex items-center gap-1.5 rounded-[2px] border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:border-purple-400 hover:bg-purple-50/70 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100 dark:hover:border-purple-500 dark:hover:bg-purple-950/50 transition-colors"
+          >
+            <Headphones className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+            <span>IEM Mix</span>
+          </a>
 
           {!lockedReadOnly && (
             <>

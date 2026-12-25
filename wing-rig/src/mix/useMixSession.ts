@@ -1,0 +1,1047 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { BridgeClientMessage, BridgeServerMessage } from '../schema/live';
+import { buildDefaultBridgeWsUrl, isLocalLanHostname } from '../store/useLiveBridge';
+import { inferMeSourceIds, sampleDemoMeters } from './demoData';
+import { DemoMixEngine, type DemoEnginePersistedState } from './demoEngine';
+import {
+  STORAGE_KEY_MIX_DEMO_STATE,
+  parseMixUrlParams,
+  readMixPreferences,
+  writeMixPreferences,
+} from './preferences';
+import { formatMixDb } from './wingColors';
+import type {
+  MixActionResponse,
+  MixBusInfo,
+  MixBusSnapshot,
+  MixCatalog,
+  MixChatMessage,
+  MixConnectionStatus,
+  MixHistoryEntry,
+  MixOrigin,
+  MixPreferences,
+  MixQuickStepDb,
+  MixSourceInfo,
+} from './types';
+
+const CONNECT_FALLBACK_TIMEOUT_MS = 2200;
+const FADER_THROTTLE_MS = 50;
+
+function readDemoPersistedState(): DemoEnginePersistedState | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_MIX_DEMO_STATE);
+    if (!raw) return undefined;
+    return JSON.parse(raw) as DemoEnginePersistedState;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeDemoPersistedState(state: DemoEnginePersistedState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY_MIX_DEMO_STATE, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface MixSessionController {
+  isDemoMode: boolean;
+  demoReason: string | null;
+  connectionStatus: MixConnectionStatus;
+  latencyMs: number | null;
+  catalog: MixCatalog;
+  activeBus: MixBusInfo;
+  activeBusIndex: number;
+  snapshot: MixBusSnapshot;
+  history: MixHistoryEntry[];
+  messages: MixChatMessage[];
+  metersBySourceId: Record<string, number>;
+  prefs: MixPreferences;
+  inferredMeSourceIds: string[];
+  effectiveMeSourceIds: string[];
+  busy: boolean;
+  selectBus: (busIndex: number) => void;
+  submitChat: (text: string, origin?: MixOrigin) => Promise<void>;
+  selectClarificationOption: (messageId: string, resolvedPrompt: string, label: string) => Promise<void>;
+  triggerQuickAction: (target: 'me' | 'click', direction: 1 | -1) => Promise<void>;
+  dragFader: (source: MixSourceInfo, levelDb: number) => void;
+  commitFader: (source: MixSourceInfo, levelDb: number, dragStartLevelDb: number) => Promise<void>;
+  toggleSendOn: (source: MixSourceInfo) => Promise<void>;
+  undoEntry: (rollbackId: string) => Promise<void>;
+  resetToSessionStart: () => Promise<void>;
+  setMeMappingOverride: (busIndex: number, sourceIds: string[] | null) => void;
+  setQuickStepDb: (step: MixQuickStepDb) => void;
+  setAutoSendDictation: (enabled: boolean) => void;
+  setHideUnusedChannels: (hidden: boolean) => void;
+  setDemoMode: (enabled: boolean) => void;
+  clearChatScreen: () => void;
+  refreshLabels: () => void;
+  reconnect: () => void;
+  setMetersActive: (active: boolean) => void;
+}
+
+function makeWelcomeMessage(bus: MixBusInfo, isDemo: boolean): MixChatMessage {
+  return {
+    id: `sys-welcome-${bus.busIndex}-${Date.now()}`,
+    role: 'system',
+    timestamp: new Date().toISOString(),
+    busIndex: bus.busIndex,
+    text: isDemo
+      ? `Ready on ${bus.name} · Bus ${bus.busIndex}. Try "a little more piano", "more guitar", "less bass", or tap Quick Actions.`
+      : `Connected to ${bus.name} · Bus ${bus.busIndex}. Ask for any send change or open the fader mixer.`,
+  };
+}
+
+export function useMixSession(): MixSessionController {
+  const urlParams = useMemo(
+    () => (typeof window !== 'undefined' ? parseMixUrlParams(window.location.search) : {}),
+    [],
+  );
+
+  const [prefs, setPrefs] = useState<MixPreferences>(() => {
+    const saved = readMixPreferences();
+    return {
+      ...saved,
+      selectedBusIndex: urlParams.busIndex ?? saved.selectedBusIndex,
+      demoModeOverride:
+        urlParams.demoParam === 'on'
+          ? 'on'
+          : urlParams.demoParam === 'off'
+            ? 'off'
+            : saved.demoModeOverride,
+    };
+  });
+
+  const demoEngineRef = useRef<DemoMixEngine | null>(null);
+  if (!demoEngineRef.current) {
+    demoEngineRef.current = new DemoMixEngine(readDemoPersistedState());
+  }
+
+  const shouldStartInDemoImmediately = useCallback(
+    (override: MixPreferences['demoModeOverride']): { demo: boolean; reason: string | null } => {
+      if (override === 'on') {
+        return { demo: true, reason: 'Demo Mode enabled' };
+      }
+      if (typeof window === 'undefined') {
+        return { demo: true, reason: 'Offline Demo Mode' };
+      }
+      if (override === 'auto' && !isLocalLanHostname(window.location.hostname)) {
+        return { demo: true, reason: 'Demo Mode — not connected to a console' };
+      }
+      return { demo: false, reason: null };
+    },
+    [],
+  );
+
+  const initialDemoCheck = shouldStartInDemoImmediately(prefs.demoModeOverride);
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(initialDemoCheck.demo);
+  const [demoReason, setDemoReason] = useState<string | null>(initialDemoCheck.reason);
+  const [connectionStatus, setConnectionStatus] = useState<MixConnectionStatus>(
+    initialDemoCheck.demo ? 'demo' : 'reconnecting',
+  );
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [catalog, setCatalog] = useState<MixCatalog>(() => demoEngineRef.current!.catalog);
+  const [snapshot, setSnapshot] = useState<MixBusSnapshot>(() =>
+    demoEngineRef.current!.getBusSnapshot(prefs.selectedBusIndex),
+  );
+  const [history, setHistory] = useState<MixHistoryEntry[]>(() =>
+    demoEngineRef.current!.getBusHistory(prefs.selectedBusIndex),
+  );
+  const [metersBySourceId, setMetersBySourceId] = useState<Record<string, number>>({});
+  const [metersActive, setMetersActive] = useState(false);
+
+  const activeBus = useMemo<MixBusInfo>(() => {
+    return (
+      catalog.buses.find((b) => b.busIndex === prefs.selectedBusIndex) ??
+      catalog.buses[0] ?? {
+        busIndex: prefs.selectedBusIndex,
+        name: `Bus ${prefs.selectedBusIndex}`,
+        col: 1,
+        icon: 0,
+        mono: false,
+        faderDb: 0,
+        muted: false,
+        isUnused: false,
+      }
+    );
+  }, [catalog.buses, prefs.selectedBusIndex]);
+
+  const [messages, setMessages] = useState<MixChatMessage[]>(() => [
+    makeWelcomeMessage(
+      demoEngineRef.current!.catalog.buses.find((b) => b.busIndex === prefs.selectedBusIndex) ??
+        demoEngineRef.current!.catalog.buses[0],
+      initialDemoCheck.demo,
+    ),
+  ]);
+
+  const inferredMeSourceIds = useMemo(
+    () => inferMeSourceIds(activeBus.name, catalog.sources),
+    [activeBus.name, catalog.sources],
+  );
+
+  const effectiveMeSourceIds = useMemo(() => {
+    const custom = prefs.meMappingByBus[prefs.selectedBusIndex];
+    if (Array.isArray(custom) && custom.length > 0) {
+      return custom;
+    }
+    return inferredMeSourceIds;
+  }, [prefs.meMappingByBus, prefs.selectedBusIndex, inferredMeSourceIds]);
+
+  // Persist preferences under wing-rig:mix:prefs:v1
+  useEffect(() => {
+    writeMixPreferences(prefs);
+  }, [prefs]);
+
+  const persistDemo = useCallback(() => {
+    if (demoEngineRef.current) {
+      writeDemoPersistedState(demoEngineRef.current.exportState());
+    }
+  }, []);
+
+  // WebSocket plumbing for live bridge mode
+  const wsRef = useRef<WebSocket | null>(null);
+  const reqSeqRef = useRef(1);
+  const pendingRequestsRef = useRef<
+    Map<string, { resolve: (res: MixActionResponse) => void; timer: ReturnType<typeof setTimeout> }>
+  >(new Map());
+  const selectedBusRef = useRef(prefs.selectedBusIndex);
+  selectedBusRef.current = prefs.selectedBusIndex;
+  const metersActiveRef = useRef(metersActive);
+  metersActiveRef.current = metersActive;
+  const reconnectNonceRef = useRef(0);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+
+  const sendWs = useCallback((msg: BridgeClientMessage) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const sendWsAction = useCallback(
+    (
+      buildMsg: (requestId: string) => BridgeClientMessage,
+      timeoutMs = 5000,
+    ): Promise<MixActionResponse> => {
+      const requestId = `mix-${Date.now().toString(36)}-${reqSeqRef.current++}`;
+      return new Promise((resolve) => {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          resolve({
+            ok: false,
+            busIndex: selectedBusRef.current,
+            code: 'OFFLINE',
+            error: 'Not connected to the Bridge Host.',
+          });
+          return;
+        }
+        const timer = setTimeout(() => {
+          pendingRequestsRef.current.delete(requestId);
+          resolve({
+            ok: false,
+            busIndex: selectedBusRef.current,
+            code: 'TIMEOUT',
+            error: 'Bridge request timed out.',
+          });
+        }, timeoutMs);
+        pendingRequestsRef.current.set(requestId, { resolve, timer });
+        ws.send(JSON.stringify(buildMsg(requestId)));
+      });
+    },
+    [],
+  );
+
+  // Manage live WS connection vs offline demo fallback
+  useEffect(() => {
+    if (isDemoMode) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setConnectionStatus('demo');
+      setLatencyMs(null);
+      setCatalog(demoEngineRef.current!.catalog);
+      setSnapshot(demoEngineRef.current!.getBusSnapshot(selectedBusRef.current));
+      setHistory(demoEngineRef.current!.getBusHistory(selectedBusRef.current));
+      return;
+    }
+
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
+      setIsDemoMode(true);
+      setDemoReason('Demo Mode — not connected to a console');
+      setConnectionStatus('demo');
+      return;
+    }
+
+    let cancelled = false;
+    let openedOnce = false;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const wsUrl = buildDefaultBridgeWsUrl(window.location);
+    setConnectionStatus('reconnecting');
+
+    const enterAutoFallback = () => {
+      if (cancelled) return;
+      if (prefs.demoModeOverride === 'off') {
+        setConnectionStatus('offline');
+        return;
+      }
+      setIsDemoMode(true);
+      setDemoReason('Demo Mode — not connected to a console');
+      setConnectionStatus('demo');
+    };
+
+    fallbackTimer = setTimeout(() => {
+      if (!openedOnce) {
+        wsRef.current?.close();
+        enterAutoFallback();
+      }
+    }, CONNECT_FALLBACK_TIMEOUT_MS);
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+    } catch {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      enterAutoFallback();
+      return;
+    }
+
+    ws.addEventListener('open', () => {
+      if (cancelled) return;
+      openedOnce = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      setConnectionStatus('connected');
+      setDemoReason(null);
+
+      ws.send(JSON.stringify({ type: 'mix_get_catalog' } satisfies BridgeClientMessage));
+      ws.send(
+        JSON.stringify({
+          type: 'mix_get_bus',
+          busIndex: selectedBusRef.current,
+        } satisfies BridgeClientMessage),
+      );
+      if (metersActiveRef.current) {
+        ws.send(
+          JSON.stringify({
+            type: 'subscribe_meters',
+            intervalMs: 100,
+          } satisfies BridgeClientMessage),
+        );
+      }
+
+      ws.send(JSON.stringify({ type: 'ping', ts: Date.now() } satisfies BridgeClientMessage));
+      pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() } satisfies BridgeClientMessage));
+        }
+      }, 6000);
+    });
+
+    ws.addEventListener('message', (ev) => {
+      if (cancelled) return;
+      let msg: BridgeServerMessage;
+      try {
+        msg = JSON.parse(String(ev.data)) as BridgeServerMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'pong') {
+        const rtt = Math.max(1, Date.now() - msg.ts);
+        setLatencyMs(rtt);
+        return;
+      }
+
+      if (msg.type === 'mix_catalog') {
+        setCatalog(msg.catalog);
+        return;
+      }
+
+      if (msg.type === 'mix_bus_state') {
+        if (msg.busIndex === selectedBusRef.current) {
+          setSnapshot(msg.snapshot);
+          setHistory(msg.history);
+        }
+        return;
+      }
+
+      if (msg.type === 'mix_bus_updated') {
+        if (msg.busIndex === selectedBusRef.current) {
+          setSnapshot(msg.snapshot);
+          if (msg.historyEntry) {
+            setHistory((prev) => {
+              const updated = prev
+                .filter((e) => e.id !== msg.historyEntry!.id)
+                .map((e) =>
+                  msg.historyEntry!.revertsRollbackId &&
+                  e.rollbackId === msg.historyEntry!.revertsRollbackId &&
+                  !e.undoneBy
+                    ? { ...e, undoneBy: msg.historyEntry!.rollbackId }
+                    : e,
+                );
+              return [msg.historyEntry!, ...updated].slice(0, 100);
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'mix_action_result') {
+        const pending = pendingRequestsRef.current.get(msg.requestId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          pendingRequestsRef.current.delete(msg.requestId);
+          pending.resolve(msg.result);
+        }
+        if (msg.result.busIndex === selectedBusRef.current) {
+          if (msg.result.snapshot) setSnapshot(msg.result.snapshot);
+          if (msg.result.history) setHistory(msg.result.history);
+        }
+        return;
+      }
+
+      if (msg.type === 'meters') {
+        const mon =
+          msg.consoles.find(
+            (c) => !/(^|[-_])foh($|[-_])/i.test(c.consoleNodeId),
+          ) ?? msg.consoles[0];
+        if (mon) {
+          const nextMeters: Record<string, number> = {};
+          for (const r of mon.readings) {
+            if (r.kind === 'ch' || r.kind === 'aux') {
+              nextMeters[`${r.kind}:${r.index}`] = r.preFaderDb;
+            }
+          }
+          setMetersBySourceId(nextMeters);
+        }
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      if (cancelled) return;
+      if (!openedOnce) {
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        enterAutoFallback();
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      if (cancelled) return;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (!openedOnce) {
+        enterAutoFallback();
+      } else {
+        setConnectionStatus('reconnecting');
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      for (const [id, pending] of pendingRequestsRef.current.entries()) {
+        clearTimeout(pending.timer);
+        pending.resolve({
+          ok: false,
+          busIndex: selectedBusRef.current,
+          code: 'DISCONNECTED',
+          error: 'Disconnected from bridge.',
+        });
+        pendingRequestsRef.current.delete(id);
+      }
+      ws.close();
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+    };
+  }, [isDemoMode, prefs.demoModeOverride, reconnectNonce]);
+
+  // Meter streaming (demo animated meters OR bridge WS subscribe_meters)
+  useEffect(() => {
+    if (!metersActive) {
+      if (!isDemoMode) {
+        sendWs({ type: 'unsubscribe_meters' });
+      }
+      return;
+    }
+
+    if (isDemoMode) {
+      const tick = () => {
+        setMetersBySourceId(sampleDemoMeters(catalog.sources, Date.now()));
+      };
+      tick();
+      const timer = setInterval(tick, 110);
+      return () => clearInterval(timer);
+    }
+
+    sendWs({ type: 'subscribe_meters', intervalMs: 100 });
+    return () => {
+      sendWs({ type: 'unsubscribe_meters' });
+    };
+  }, [metersActive, isDemoMode, catalog.sources, sendWs]);
+
+  // Keep snapshot/history synced when bus switches
+  const selectBus = useCallback(
+    (busIndex: number) => {
+      setPrefs((prev) => ({ ...prev, selectedBusIndex: busIndex }));
+      if (isDemoMode) {
+        setSnapshot(demoEngineRef.current!.getBusSnapshot(busIndex));
+        setHistory(demoEngineRef.current!.getBusHistory(busIndex));
+      } else {
+        sendWs({ type: 'mix_get_bus', busIndex });
+      }
+
+      const targetBus = catalog.buses.find((b) => b.busIndex === busIndex);
+      if (targetBus) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `sys-switch-${busIndex}-${Date.now()}`,
+            role: 'system',
+            timestamp: new Date().toISOString(),
+            busIndex,
+            text: `Switched to ${targetBus.name} · Bus ${busIndex}`,
+          },
+        ]);
+      }
+    },
+    [isDemoMode, sendWs, catalog.buses],
+  );
+
+  const appendConsoleReplyFromResponse = useCallback(
+    (busIndex: number, res: MixActionResponse) => {
+      const now = new Date().toISOString();
+      const id = `con-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+      if (!res.ok) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id,
+            role: 'console',
+            timestamp: now,
+            busIndex,
+            text: res.error ?? 'Could not apply mix change.',
+            error: true,
+          },
+        ]);
+        return;
+      }
+
+      const rr = res.resolveResult;
+      if (rr?.status === 'ambiguous') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id,
+            role: 'console',
+            timestamp: now,
+            busIndex,
+            text: rr.prompt,
+            clarification: {
+              prompt: rr.prompt,
+              options: rr.options,
+              resolved: false,
+            },
+            simulated: rr.simulated,
+          },
+        ]);
+        return;
+      }
+
+      if (rr?.status === 'unresolved') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id,
+            role: 'console',
+            timestamp: now,
+            busIndex,
+            text: rr.message,
+            simulated: rr.simulated,
+            error: true,
+          },
+        ]);
+        return;
+      }
+
+      const changes = res.historyEntry?.changes ?? [];
+      const header =
+        res.historyEntry?.origin === 'undo'
+          ? `Undone on Bus ${busIndex}:`
+          : res.historyEntry?.origin === 'reset'
+            ? `Reset Bus ${busIndex} to start of session:`
+            : changes.length > 0
+              ? `Done on Bus ${busIndex}:`
+              : `No change needed on Bus ${busIndex}.`;
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id,
+          role: 'console',
+          timestamp: now,
+          busIndex,
+          text: header,
+          changes: changes.length > 0 ? changes : undefined,
+          notes: rr?.status === 'resolved' ? rr.notes : undefined,
+          simulated: rr?.simulated || res.historyEntry?.simulated,
+        },
+      ]);
+    },
+    [],
+  );
+
+  const submitChat = useCallback(
+    async (rawText: string, origin: MixOrigin = 'chat') => {
+      const text = rawText.trim();
+      if (!text) return;
+      const busIndex = selectedBusRef.current;
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `mus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'musician',
+          timestamp: new Date().toISOString(),
+          busIndex,
+          text,
+        },
+      ]);
+
+      setBusy(true);
+      try {
+        let res: MixActionResponse;
+        if (isDemoMode) {
+          res = await demoEngineRef.current!.handleChat(busIndex, {
+            text,
+            meSourceIds: effectiveMeSourceIds,
+            stepSizeDb: prefs.quickStepDb,
+            origin,
+          });
+          if (res.snapshot) setSnapshot(res.snapshot);
+          if (res.history) setHistory(res.history);
+          persistDemo();
+        } else {
+          res = await sendWsAction((requestId) => ({
+            type: 'mix_chat',
+            requestId,
+            busIndex,
+            text,
+            meSourceIds: effectiveMeSourceIds,
+            stepSizeDb: prefs.quickStepDb,
+            origin,
+          }));
+        }
+        appendConsoleReplyFromResponse(busIndex, res);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      isDemoMode,
+      effectiveMeSourceIds,
+      prefs.quickStepDb,
+      persistDemo,
+      sendWsAction,
+      appendConsoleReplyFromResponse,
+    ],
+  );
+
+  const selectClarificationOption = useCallback(
+    async (messageId: string, resolvedPrompt: string, label: string) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId && m.clarification
+            ? { ...m, clarification: { ...m.clarification, resolved: true } }
+            : m,
+        ),
+      );
+      const busIndex = selectedBusRef.current;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `mus-chip-${Date.now().toString(36)}`,
+          role: 'musician',
+          timestamp: new Date().toISOString(),
+          busIndex,
+          text: label,
+        },
+      ]);
+      setBusy(true);
+      try {
+        let res: MixActionResponse;
+        if (isDemoMode) {
+          res = await demoEngineRef.current!.handleChat(busIndex, {
+            text: resolvedPrompt,
+            meSourceIds: effectiveMeSourceIds,
+            stepSizeDb: prefs.quickStepDb,
+            origin: 'chat',
+          });
+          if (res.snapshot) setSnapshot(res.snapshot);
+          if (res.history) setHistory(res.history);
+          persistDemo();
+        } else {
+          res = await sendWsAction((requestId) => ({
+            type: 'mix_chat',
+            requestId,
+            busIndex,
+            text: resolvedPrompt,
+            meSourceIds: effectiveMeSourceIds,
+            stepSizeDb: prefs.quickStepDb,
+            origin: 'chat',
+          }));
+        }
+        appendConsoleReplyFromResponse(busIndex, res);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      isDemoMode,
+      effectiveMeSourceIds,
+      prefs.quickStepDb,
+      persistDemo,
+      sendWsAction,
+      appendConsoleReplyFromResponse,
+    ],
+  );
+
+  const triggerQuickAction = useCallback(
+    async (target: 'me' | 'click', direction: 1 | -1) => {
+      const step = prefs.quickStepDb;
+      const sign = direction > 0 ? '+' : '-';
+      const label =
+        target === 'me'
+          ? `${direction > 0 ? 'More' : 'Less'} Me (${sign}${step} dB)`
+          : `${direction > 0 ? 'More' : 'Less'} Click (${sign}${step} dB)`;
+      await submitChat(label, 'quick-action');
+    },
+    [prefs.quickStepDb, submitChat],
+  );
+
+  // Throttled live fader drag (~50ms) + single history commit on pointer-up
+  const lastDragSendMsRef = useRef<Record<string, number>>({});
+
+  const dragFader = useCallback(
+    (source: MixSourceInfo, levelDb: number) => {
+      const busIndex = selectedBusRef.current;
+
+      // Optimistic local UI update for smooth 60fps thumb movement
+      setSnapshot((prev) => {
+        const cur = prev.sends[source.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          sends: {
+            ...prev.sends,
+            [source.id]: { ...cur, levelDb },
+          },
+        };
+      });
+
+      const now = Date.now();
+      const last = lastDragSendMsRef.current[source.id] ?? 0;
+      if (now - last < FADER_THROTTLE_MS) {
+        return;
+      }
+      lastDragSendMsRef.current[source.id] = now;
+
+      if (isDemoMode) {
+        demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          levelDb,
+          commit: false,
+        });
+      } else {
+        sendWs({
+          type: 'mix_set_send',
+          busIndex,
+          kind: source.kind,
+          index: source.index,
+          levelDb,
+          commit: false,
+          origin: 'fader',
+        });
+      }
+    },
+    [isDemoMode, sendWs],
+  );
+
+  const commitFader = useCallback(
+    async (source: MixSourceInfo, levelDb: number, dragStartLevelDb: number) => {
+      const busIndex = selectedBusRef.current;
+      lastDragSendMsRef.current[source.id] = Date.now();
+
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          levelDb,
+          dragStartLevelDb,
+          commit: true,
+          origin: 'fader',
+          requestText: 'Manual fader',
+        });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.history) setHistory(res.history);
+        persistDemo();
+        return;
+      }
+
+      const res = await sendWsAction((requestId) => ({
+        type: 'mix_set_send',
+        requestId,
+        busIndex,
+        kind: source.kind,
+        index: source.index,
+        levelDb,
+        dragStartLevelDb,
+        commit: true,
+        origin: 'fader',
+        requestText: 'Manual fader',
+      }));
+      if (res.snapshot) setSnapshot(res.snapshot);
+      if (res.history) setHistory(res.history);
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const toggleSendOn = useCallback(
+    async (source: MixSourceInfo) => {
+      const busIndex = selectedBusRef.current;
+      const cur = snapshot.sends[source.id];
+      const nextOn = !(cur?.on ?? false);
+
+      setSnapshot((prev) => {
+        const existing = prev.sends[source.id];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          sends: {
+            ...prev.sends,
+            [source.id]: { ...existing, on: nextOn },
+          },
+        };
+      });
+
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          on: nextOn,
+          commit: true,
+          origin: 'fader',
+          requestText: `${nextOn ? 'Unmute' : 'Mute'} ${source.name}`,
+        });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.history) setHistory(res.history);
+        persistDemo();
+        return;
+      }
+
+      await sendWsAction((requestId) => ({
+        type: 'mix_set_send',
+        requestId,
+        busIndex,
+        kind: source.kind,
+        index: source.index,
+        on: nextOn,
+        commit: true,
+        origin: 'fader',
+        requestText: `${nextOn ? 'Unmute' : 'Mute'} ${source.name}`,
+      }));
+    },
+    [snapshot.sends, isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const undoEntry = useCallback(
+    async (rollbackId: string) => {
+      const busIndex = selectedBusRef.current;
+      setBusy(true);
+      try {
+        let res: MixActionResponse;
+        if (isDemoMode) {
+          res = demoEngineRef.current!.undo(busIndex, rollbackId);
+          if (res.snapshot) setSnapshot(res.snapshot);
+          if (res.history) setHistory(res.history);
+          persistDemo();
+        } else {
+          res = await sendWsAction((requestId) => ({
+            type: 'mix_undo',
+            requestId,
+            busIndex,
+            rollbackId,
+          }));
+        }
+        if (res.ok && res.historyEntry) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `con-undo-${Date.now().toString(36)}`,
+              role: 'console',
+              timestamp: new Date().toISOString(),
+              busIndex,
+              text: `Undone on Bus ${busIndex}:`,
+              changes: res.historyEntry!.changes,
+            },
+          ]);
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const resetToSessionStart = useCallback(async () => {
+    const busIndex = selectedBusRef.current;
+    setBusy(true);
+    try {
+      let res: MixActionResponse;
+      if (isDemoMode) {
+        res = demoEngineRef.current!.resetToSessionStart(busIndex);
+        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.history) setHistory(res.history);
+        persistDemo();
+      } else {
+        res = await sendWsAction((requestId) => ({
+          type: 'mix_reset',
+          requestId,
+          busIndex,
+        }));
+      }
+      if (res.ok) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `con-reset-${Date.now().toString(36)}`,
+            role: 'console',
+            timestamp: new Date().toISOString(),
+            busIndex,
+            text:
+              res.historyEntry && res.historyEntry.changes.length > 0
+                ? `Reset Bus ${busIndex} to start of session (${res.historyEntry.changes.length} send${res.historyEntry.changes.length === 1 ? '' : 's'} restored):`
+                : `Bus ${busIndex} is already at start-of-session levels (${formatMixDb(snapshot.masterDb)} master).`,
+            changes: res.historyEntry?.changes.slice(0, 8),
+          },
+        ]);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [isDemoMode, persistDemo, sendWsAction, snapshot.masterDb]);
+
+  const setMeMappingOverride = useCallback((busIndex: number, sourceIds: string[] | null) => {
+    setPrefs((prev) => {
+      const nextMap = { ...prev.meMappingByBus };
+      if (!sourceIds || sourceIds.length === 0) {
+        delete nextMap[busIndex];
+      } else {
+        nextMap[busIndex] = sourceIds;
+      }
+      return { ...prev, meMappingByBus: nextMap };
+    });
+  }, []);
+
+  const setQuickStepDb = useCallback((quickStepDb: MixQuickStepDb) => {
+    setPrefs((prev) => ({ ...prev, quickStepDb }));
+  }, []);
+
+  const setAutoSendDictation = useCallback((autoSendDictation: boolean) => {
+    setPrefs((prev) => ({ ...prev, autoSendDictation }));
+  }, []);
+
+  const setHideUnusedChannels = useCallback((hideUnusedChannels: boolean) => {
+    setPrefs((prev) => ({ ...prev, hideUnusedChannels }));
+  }, []);
+
+  const setDemoMode = useCallback((enabled: boolean) => {
+    setPrefs((prev) => ({ ...prev, demoModeOverride: enabled ? 'on' : 'off' }));
+    setIsDemoMode(enabled);
+    setDemoReason(enabled ? 'Demo Mode enabled' : null);
+    if (!enabled) {
+      reconnectNonceRef.current += 1;
+      setReconnectNonce(reconnectNonceRef.current);
+    }
+  }, []);
+
+  const clearChatScreen = useCallback(() => {
+    setMessages([]);
+  }, []);
+
+  const refreshLabels = useCallback(() => {
+    if (isDemoMode) {
+      setCatalog({ ...demoEngineRef.current!.catalog, updatedAt: new Date().toISOString() });
+      setSnapshot(demoEngineRef.current!.getBusSnapshot(selectedBusRef.current));
+      return;
+    }
+    sendWs({ type: 'mix_get_catalog' });
+    sendWs({ type: 'mix_get_bus', busIndex: selectedBusRef.current });
+  }, [isDemoMode, sendWs]);
+
+  const reconnect = useCallback(() => {
+    if (isDemoMode) {
+      setDemoMode(false);
+      return;
+    }
+    reconnectNonceRef.current += 1;
+    setReconnectNonce(reconnectNonceRef.current);
+  }, [isDemoMode, setDemoMode]);
+
+  return {
+    isDemoMode,
+    demoReason,
+    connectionStatus,
+    latencyMs,
+    catalog,
+    activeBus,
+    activeBusIndex: prefs.selectedBusIndex,
+    snapshot,
+    history,
+    messages,
+    metersBySourceId,
+    prefs,
+    inferredMeSourceIds,
+    effectiveMeSourceIds,
+    busy,
+    selectBus,
+    submitChat,
+    selectClarificationOption,
+    triggerQuickAction,
+    dragFader,
+    commitFader,
+    toggleSendOn,
+    undoEntry,
+    resetToSessionStart,
+    setMeMappingOverride,
+    setQuickStepDb,
+    setAutoSendDictation,
+    setHideUnusedChannels,
+    setDemoMode,
+    clearChatScreen,
+    refreshLabels,
+    reconnect,
+    setMetersActive,
+  };
+}

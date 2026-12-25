@@ -59,6 +59,7 @@ APPLETS = {
     # Behringer WING Rig Visualizer (React + Vite + TypeScript).
     "wing-rig": [
         r"index\.html",
+        r"mix/index\.html",
         r"package(?:-lock)?\.json",
         r"tsconfig(?:\.[A-Za-z0-9_-]+)?\.json",
         r"vite\.config\.ts",
