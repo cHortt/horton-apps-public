@@ -212,7 +212,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
       ) : (
         <div className="mx-auto flex h-[100dvh] w-full max-w-2xl flex-col bg-black">
           {/* Chat View Top Bar */}
-          <header className="relative flex shrink-0 items-center justify-between px-3.5 pt-3 pb-2.5">
+          <header className="relative flex shrink-0 items-center justify-between pt-[calc(0.75rem+env(safe-area-inset-top))] pb-2.5 pl-[calc(0.875rem+env(safe-area-inset-left))] pr-[calc(0.875rem+env(safe-area-inset-right))]">
             {/* Top-left: plain gear icon -> Options modal directly */}
             <button
               type="button"
@@ -288,7 +288,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
           {session.isDemoMode && (
             <div
               role="status"
-              className="mx-3.5 mb-2 flex items-center justify-between gap-2 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+              className="ml-[calc(0.875rem+env(safe-area-inset-left))] mr-[calc(0.875rem+env(safe-area-inset-right))] mb-2 flex items-center justify-between gap-2 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span
@@ -310,7 +310,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
           )}
 
           {/* Scrollable Chat Log */}
-          <main className="flex-1 overflow-y-auto px-3.5 py-2 space-y-3">
+          <main className="flex-1 overflow-y-auto py-2 pl-[calc(0.875rem+env(safe-area-inset-left))] pr-[calc(0.875rem+env(safe-area-inset-right))] space-y-3">
             {session.messages.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-center px-6 py-12">
                 <WingStageIcon
@@ -487,7 +487,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
           </main>
 
           {/* Bottom composer + Quick Actions button & floating 2×2 pop-up */}
-          <footer className="relative shrink-0 px-3.5 pb-[max(env(safe-area-inset-bottom),14px)] pt-2">
+          <footer className="relative shrink-0 pl-[calc(0.875rem+env(safe-area-inset-left))] pr-[calc(0.875rem+env(safe-area-inset-right))] pb-[max(env(safe-area-inset-bottom),14px)] pt-2">
             {dictationHint && (
               <div className="mb-2 px-2 text-center text-[11px] text-zinc-400">
                 {dictationHint}
@@ -578,7 +578,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
         </div>
       )}
 
-      {/* Bus 1–16 picker drawer (opened from top-center bus pill) */}
+      {/* Bus 1–16 picker bottom sheet (opened from top-center bus pill) */}
       <BusDrawer
         open={busDrawerOpen}
         buses={session.catalog.buses}

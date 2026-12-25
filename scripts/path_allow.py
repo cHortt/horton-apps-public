@@ -60,6 +60,7 @@ APPLETS = {
     "wing-rig": [
         r"index\.html",
         r"mix/index\.html",
+        r"public/mix/mix\.webmanifest",
         r"package(?:-lock)?\.json",
         r"tsconfig(?:\.[A-Za-z0-9_-]+)?\.json",
         r"vite\.config\.ts",

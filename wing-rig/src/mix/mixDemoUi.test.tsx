@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DemoMixEngine } from './demoEngine';
@@ -21,10 +25,35 @@ import { OptionsModal } from './components/OptionsModal';
 import { QuickActionsPopup } from './components/QuickActionsPopup';
 import {
   LiveFaderMixer,
+  LiveFaderMixerView,
+  MasterFaderStripView,
+  computeNudgedMasterDb,
   faderPositionToSendDb,
   sendDbToFaderPosition,
 } from './components/LiveFaderMixer';
 import type { MixChatMessage, MixHistoryEntry } from './types';
+
+function findReactElement(
+  node: ReactNode,
+  predicate: (el: ReactElement<Record<string, unknown>>) => boolean,
+): ReactElement<Record<string, unknown>> | null {
+  if (!node || typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
+    return null;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findReactElement(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (isValidElement(node)) {
+    const el = node as ReactElement<Record<string, unknown>>;
+    if (predicate(el)) return el;
+    return findReactElement(el.props.children as ReactNode, predicate);
+  }
+  return null;
+}
 
 function makeMockSession(
   engine: DemoMixEngine,
@@ -107,7 +136,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     const snap = engine.getBusSnapshot(3);
     const bus3Color = getWingStageColor(bus.col);
 
-    // 1. BusDrawer lists all 16 buses with WING col colors & active highlight, and NO footer Options button
+    // 1. BusDrawer renders as a bottom sheet listing all 16 buses with WING col colors & active highlight, and NO footer Options button
     const drawerHtml = renderToStaticMarkup(
       <BusDrawer
         open
@@ -118,6 +147,18 @@ describe('Offline / Demo Mode UI & Interactions', () => {
         onClose={() => {}}
       />,
     );
+    expect(drawerHtml).toContain('role="dialog"');
+    expect(drawerHtml).toContain('aria-modal="true"');
+    expect(drawerHtml).toContain('aria-label="Select Your Mix"');
+    expect(drawerHtml).toContain('items-end');
+    expect(drawerHtml).toContain('rounded-t-3xl');
+    expect(drawerHtml).toContain('max-w-2xl');
+    expect(drawerHtml).toContain('data-testid="bus-sheet-handle"');
+    expect(drawerHtml).toContain('aria-label="Close bus picker"');
+    expect(drawerHtml).toContain('safe-area-inset-bottom');
+    expect(drawerHtml).toContain('safe-area-inset-top');
+    expect(drawerHtml).not.toContain('border-r');
+    expect(drawerHtml).not.toContain('w-[min(86vw,340px)]');
     expect(drawerHtml).toContain('Select Your Mix');
     expect(drawerHtml).toContain('Bus 1');
     expect(drawerHtml).toContain('Bus 16');
@@ -150,7 +191,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(qaHtml).not.toContain('Mute Click');
     expect(qaHtml).not.toContain('Undo');
 
-    // 3. LiveFaderMixer renders 48 strips + pinned Master fader control, and NO History button
+    // 3. LiveFaderMixer renders 48 strips with Master fader hidden by default (toggleable via header Master dB button), and NO History button
     const fullMixerHtml = renderToStaticMarkup(
       <LiveFaderMixer
         bus={bus}
@@ -171,11 +212,14 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(fullMixerHtml).toContain('CH 40');
     expect(fullMixerHtml).toContain('AUX 8');
     expect(fullMixerHtml).toContain('Keys L/R');
-    expect(fullMixerHtml).toContain('MASTER');
-    expect(fullMixerHtml).toContain('aria-label="Bus 3 Master level"');
-    expect(fullMixerHtml).toContain('aria-label="Decrease master level"');
-    expect(fullMixerHtml).toContain('aria-label="Increase master level"');
+    expect(fullMixerHtml).toContain('data-testid="master-toggle-button"');
+    expect(fullMixerHtml).toContain('aria-expanded="false"');
+    expect(fullMixerHtml).toContain('aria-pressed="false"');
     expect(fullMixerHtml).toContain('0.0 dB');
+    expect(fullMixerHtml).not.toContain('aria-label="Bus 3 Master fader"');
+    expect(fullMixerHtml).not.toContain('aria-label="Bus 3 Master level"');
+    expect(fullMixerHtml).not.toContain('aria-label="Decrease master level"');
+    expect(fullMixerHtml).not.toContain('aria-label="Increase master level"');
     expect(fullMixerHtml).not.toContain('Open Session History');
     expect(fullMixerHtml).not.toContain('lucide-history');
 
@@ -199,7 +243,8 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(filteredMixerHtml).not.toContain('CH 40');
     expect(filteredMixerHtml).not.toContain('AUX 8');
     expect(filteredMixerHtml).toContain('Keys L/R');
-    expect(filteredMixerHtml).toContain('aria-label="Bus 3 Master level"');
+    expect(filteredMixerHtml).toContain('data-testid="master-toggle-button"');
+    expect(filteredMixerHtml).not.toContain('aria-label="Bus 3 Master level"');
 
     // 4. OptionsModal renders all existing Option items
     const optsHtml = renderToStaticMarkup(
@@ -503,5 +548,241 @@ describe('Offline / Demo Mode UI & Interactions', () => {
       const pos = sendDbToFaderPosition(db);
       expect(Math.abs(faderPositionToSendDb(pos) - db)).toBeLessThanOrEqual(0.2);
     }
+  });
+
+  it('configures iOS standalone PWA viewport/meta tags and relative web app manifest in mix/index.html', () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const wingRigRoot = path.resolve(testDir, '../..');
+    const html = readFileSync(path.join(wingRigRoot, 'mix/index.html'), 'utf8');
+
+    expect(html).toContain('viewport-fit=cover');
+    expect(html).toMatch(/<meta\s+name="apple-mobile-web-app-capable"\s+content="yes"\s*\/?>/);
+    expect(html).toMatch(/<meta\s+name="mobile-web-app-capable"\s+content="yes"\s*\/?>/);
+    expect(html).toMatch(
+      /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"\s*\/?>/,
+    );
+    expect(html).toMatch(/<meta\s+name="theme-color"\s+content="#000000"\s*\/?>/);
+    expect(html).toMatch(/<link\s+rel="manifest"\s+href="\.\/mix\.webmanifest"\s*\/?>/);
+
+    const manifestRaw = readFileSync(path.join(wingRigRoot, 'public/mix/mix.webmanifest'), 'utf8');
+    const manifest = JSON.parse(manifestRaw) as Record<string, string>;
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.background_color).toBe('#000000');
+    expect(manifest.theme_color).toBe('#000000');
+    expect(manifest.start_url).toBe('./');
+    expect(manifest.scope).toBe('./');
+  });
+
+  it('applies safe-area insets across Chat header/footer, LiveFaderMixer, OptionsModal, and BusDrawer', () => {
+    const engine = new DemoMixEngine();
+    const bus = engine.catalog.buses[2];
+    const snap = engine.getBusSnapshot(3);
+
+    // Chat view header top + horizontal insets, and footer bottom + horizontal insets
+    const chatHtml = renderToStaticMarkup(<MixApp />);
+    const headerMatch = chatHtml.match(/<header\b[^>]*>/);
+    expect(headerMatch?.[0]).toContain('safe-area-inset-top');
+    expect(headerMatch?.[0]).toContain('safe-area-inset-left');
+    expect(headerMatch?.[0]).toContain('safe-area-inset-right');
+
+    const footerMatch = chatHtml.match(/<footer\b[^>]*>/);
+    expect(footerMatch?.[0]).toContain('safe-area-inset-bottom');
+    expect(footerMatch?.[0]).toContain('safe-area-inset-left');
+    expect(footerMatch?.[0]).toContain('safe-area-inset-right');
+
+    // LiveFaderMixer top bar + fader bank + pinned Master strip include top, bottom, and left/right insets
+    const mixerHtml = renderToStaticMarkup(
+      <LiveFaderMixer
+        bus={bus}
+        sources={engine.catalog.sources}
+        snapshot={snap}
+        metersBySourceId={{}}
+        connectionStatus="demo"
+        effectiveMeSourceIds={['ch:15']}
+        hideUnusedChannels={false}
+        onReturnToChat={() => {}}
+        onDragFader={() => {}}
+        onCommitFader={async () => {}}
+        onToggleSendOn={async () => {}}
+        onDragMaster={() => {}}
+        onCommitMaster={async () => {}}
+      />,
+    );
+    const mixerHeaderMatch = mixerHtml.match(/<header\b[^>]*>/);
+    expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-top');
+    expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-left');
+    expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-right');
+    expect(mixerHtml).toContain('safe-area-inset-bottom');
+
+    // OptionsModal respects bottom, top, and horizontal safe-area insets
+    const optsHtml = renderToStaticMarkup(
+      <OptionsModal
+        open
+        bus={bus}
+        sources={engine.catalog.sources}
+        prefs={DEFAULT_MIX_PREFERENCES}
+        inferredMeSourceIds={['ch:15']}
+        effectiveMeSourceIds={['ch:15']}
+        isDemoMode
+        connectionStatus="demo"
+        latencyMs={null}
+        onSetMeMappingOverride={() => {}}
+        onSetQuickStepDb={() => {}}
+        onSetAutoSendDictation={() => {}}
+        onSetHideUnusedChannels={() => {}}
+        onSetDemoMode={() => {}}
+        onClearChatScreen={() => {}}
+        onRefreshLabels={() => {}}
+        onReconnect={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(optsHtml).toContain('safe-area-inset-bottom');
+    expect(optsHtml).toContain('safe-area-inset-top');
+    expect(optsHtml).toContain('safe-area-inset-left');
+    expect(optsHtml).toContain('safe-area-inset-right');
+  });
+
+  it('toggles LiveFaderMixer Master fader open/closed from top-right Master dB button, adjusts bus-scoped gain with +3 dB ceiling and no undo log, and keeps safe-area insets', () => {
+    const engine = new DemoMixEngine();
+    const bus = engine.catalog.buses[2]; // Bus 3 Keys
+    const meSet = new Set(['ch:15']);
+    let masterOpen = false;
+
+    const onDragMaster = (levelDb: number) => {
+      engine.setMaster(3, { levelDb });
+    };
+    const onCommitMaster = async (levelDb: number) => {
+      engine.setMaster(3, { levelDb });
+    };
+
+    const makeViewProps = () => ({
+      bus,
+      sources: engine.catalog.sources,
+      visibleSources: engine.catalog.sources,
+      snapshot: engine.getBusSnapshot(3),
+      metersBySourceId: {},
+      connectionStatus: 'demo' as const,
+      effectiveMeSourceIds: ['ch:15'],
+      meSet,
+      hideUnusedChannels: false,
+      masterOpen,
+      onReturnToChat: () => {},
+      onToggleMaster: () => {
+        masterOpen = !masterOpen;
+      },
+      onScrollToMe: () => {},
+      setStripElement: () => {},
+      masterSliderRef: { current: null },
+      onDragFader: () => {},
+      onCommitFader: async () => {},
+      onToggleSendOn: async () => {},
+      onDragMaster,
+      onCommitMaster,
+    });
+
+    // 1. Starts hidden by default so channel faders get full width
+    const closedTree = LiveFaderMixerView(makeViewProps());
+    const closedHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
+    const toggleBtnClosed = findReactElement(
+      closedTree,
+      (el) => el.props['data-testid'] === 'master-toggle-button',
+    );
+    expect(toggleBtnClosed).not.toBeNull();
+    expect(toggleBtnClosed?.props['aria-expanded']).toBe(false);
+    expect(toggleBtnClosed?.props['aria-pressed']).toBe(false);
+    expect(closedHtml).not.toContain('aria-label="Bus 3 Master fader"');
+    expect(closedHtml).not.toContain('aria-label="Bus 3 Master level"');
+    // Full-width fader bank respects left, right, and bottom insets while Master is hidden
+    const closedMainMatch = closedHtml.match(/<main\b[^>]*>/);
+    expect(closedMainMatch?.[0]).toContain('safe-area-inset-left');
+    expect(closedMainMatch?.[0]).toContain('safe-area-inset-right');
+    expect(closedMainMatch?.[0]).toContain('safe-area-inset-bottom');
+
+    // 2. Tap top-right Master dB button -> Master fader toggles open
+    (toggleBtnClosed!.props.onClick as () => void)();
+    expect(masterOpen).toBe(true);
+
+    const openTree = LiveFaderMixerView(makeViewProps());
+    const openHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
+    const toggleBtnOpen = findReactElement(
+      openTree,
+      (el) => el.props['data-testid'] === 'master-toggle-button',
+    );
+    expect(toggleBtnOpen?.props['aria-expanded']).toBe(true);
+    expect(toggleBtnOpen?.props['aria-pressed']).toBe(true);
+    expect(openHtml).toContain('aria-label="Bus 3 Master fader"');
+    expect(openHtml).toContain('aria-label="Bus 3 Master level"');
+    expect(openHtml).toContain('aria-label="Decrease master level"');
+    expect(openHtml).toContain('aria-label="Increase master level"');
+    expect(openHtml).toContain('MASTER');
+    // When shown, Master fader dock respects bottom and right safe-area insets (while header/main keep top & left)
+    const masterAsideMatch = openHtml.match(/<aside\b[^>]*>/);
+    expect(masterAsideMatch?.[0]).toContain('safe-area-inset-bottom');
+    expect(masterAsideMatch?.[0]).toContain('safe-area-inset-right');
+
+    // 3. Adjust bus-scoped master gain via +1 dB / -1 dB controls (respects +3 dB ceiling, never logged to undo)
+    const makeMasterStripTree = () =>
+      MasterFaderStripView({
+        bus,
+        masterDb: engine.getBusSnapshot(3).masterDb,
+        sliderRef: { current: null },
+        onDragMaster,
+        onCommitMaster,
+        isDragging: false,
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        onPointerCancel: () => {},
+        onKeyDown: () => {},
+        onNudgeMaster: (deltaDb) => {
+          const nextDb = computeNudgedMasterDb(engine.getBusSnapshot(3).masterDb, deltaDb);
+          onDragMaster(nextDb);
+          void onCommitMaster(nextDb);
+        },
+      });
+
+    for (const expectedDb of [1, 2, 3]) {
+      const incBtn = findReactElement(
+        makeMasterStripTree(),
+        (el) => el.props['aria-label'] === 'Increase master level',
+      );
+      expect(incBtn).not.toBeNull();
+      expect(incBtn?.props.disabled).toBe(false);
+      (incBtn!.props.onClick as () => void)();
+      expect(engine.getBusSnapshot(3).masterDb).toBe(expectedDb);
+    }
+
+    // At +3 dB ear-safety ceiling, +1 dB button is disabled and helper clamps at +3 dB
+    const incBtnAtMax = findReactElement(
+      makeMasterStripTree(),
+      (el) => el.props['aria-label'] === 'Increase master level',
+    );
+    expect(incBtnAtMax?.props.disabled).toBe(true);
+    expect(computeNudgedMasterDb(3, 1)).toBe(MIX_EAR_SAFETY_MAX_DB);
+
+    // Decrease master level by -1 dB
+    const decBtn = findReactElement(
+      makeMasterStripTree(),
+      (el) => el.props['aria-label'] === 'Decrease master level',
+    );
+    expect(decBtn).not.toBeNull();
+    (decBtn!.props.onClick as () => void)();
+    expect(engine.getBusSnapshot(3).masterDb).toBe(2);
+
+    // Strictly bus-scoped (Bus 1 untouched) and never logged to undo history
+    expect(engine.getBusSnapshot(1).masterDb).toBe(0);
+    expect(engine.getBusHistory(3)).toHaveLength(0);
+
+    // 4. Tap top-right Master dB button again -> Master fader toggles closed and header reflects updated dB
+    (toggleBtnOpen!.props.onClick as () => void)();
+    expect(masterOpen).toBe(false);
+
+    const closedAgainHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
+    expect(closedAgainHtml).toContain('aria-expanded="false"');
+    expect(closedAgainHtml).toContain('aria-pressed="false"');
+    expect(closedAgainHtml).toContain('+2.0 dB');
+    expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master fader"');
+    expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master level"');
   });
 });
