@@ -128,13 +128,13 @@ export function MixMinimapDock({
 
   const rightCaption =
     mode === 'all'
-      ? '↔ Drag to scroll · Faders locked vertically'
-      : '↔ Tap header to edit · Drag minimap to scroll';
+      ? '↔ Swipe or minimap · Grab cap to adjust'
+      : '↔ Swipe or minimap · Tap header to edit';
 
   return (
     <div
       data-testid="mix-minimap-dock"
-      className="shrink-0 border-t border-white/8 bg-[#050507]/95 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))]"
+      className="mix-minimap-dock shrink-0 border-t border-white/8 bg-[#050507]/95 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))]"
     >
       {/* Minimap interactive scrub bar (fixed 46px height) */}
       <div

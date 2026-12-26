@@ -205,6 +205,8 @@ function FaderStrip({
     pointerId: number;
     startLevelDb: number;
     lastLevelDb: number;
+    startClientY: number;
+    startPos: number;
   } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -213,33 +215,38 @@ function FaderStrip({
   const meterPct = meterDbToHeightPct(meterDb);
   const unityPos = sendDbToFaderPosition(0);
 
-  const computeDbFromClientY = (clientY: number): number => {
+  // Cap-only drag: the level follows the finger's vertical delta from where the cap was grabbed,
+  // so grabbing the cap never jumps the send to the touch point.
+  const computeDbFromDelta = (clientY: number): number => {
+    const drag = draggingRef.current;
     const track = trackRef.current;
-    if (!track) return send.levelDb;
+    if (!drag || !track) return send.levelDb;
     const rect = track.getBoundingClientRect();
-    if (rect.height <= 0) return send.levelDb;
-    const relFromBottom = (rect.bottom - clientY) / rect.height;
-    return faderPositionToSendDb(relFromBottom);
+    if (rect.height <= 0) return drag.startLevelDb;
+    const deltaPos = (drag.startClientY - clientY) / rect.height;
+    const targetPos = Math.max(0, Math.min(1, drag.startPos + deltaPos));
+    return faderPositionToSendDb(targetPos);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    const nextDb = computeDbFromClientY(e.clientY);
     draggingRef.current = {
       pointerId: e.pointerId,
       startLevelDb: send.levelDb,
-      lastLevelDb: nextDb,
+      lastLevelDb: send.levelDb,
+      startClientY: e.clientY,
+      startPos: sendDbToFaderPosition(send.levelDb),
     };
     setIsDragging(true);
-    onDrag(source, nextDb);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = draggingRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     e.preventDefault();
-    const nextDb = computeDbFromClientY(e.clientY);
+    const nextDb = computeDbFromDelta(e.clientY);
     drag.lastLevelDb = nextDb;
     onDrag(source, nextDb);
   };
@@ -247,10 +254,12 @@ function FaderStrip({
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = draggingRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    const finalDb = computeDbFromDelta(e.clientY);
     draggingRef.current = null;
     setIsDragging(false);
-    const finalDb = computeDbFromClientY(e.clientY);
-    void onCommit(source, finalDb, drag.startLevelDb);
+    if (finalDb !== drag.startLevelDb || drag.lastLevelDb !== drag.startLevelDb) {
+      void onCommit(source, finalDb, drag.startLevelDb);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -332,7 +341,7 @@ function FaderStrip({
       </div>
 
       {/* Tall vertical fader track + tactile thumb + thin live green signal meter bar alongside */}
-      <div className="flex flex-1 min-h-[120px] items-stretch justify-center gap-2 px-2 py-1.5">
+      <div className="mix-fader-track-section flex flex-1 min-h-[60px] items-stretch justify-center gap-2 px-2 py-1.5">
         {/* Vertical fader track */}
         <div
           ref={trackRef}
@@ -343,13 +352,10 @@ function FaderStrip({
           aria-valuemax={MIX_EAR_SAFETY_MAX_DB}
           aria-valuenow={send.levelDb <= MIX_MIN_LEVEL_DB ? MIX_MIN_LEVEL_DB : send.levelDb}
           aria-valuetext={formatMixDb(send.levelDb)}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={finishDrag}
-          onPointerCancel={finishDrag}
           onKeyDown={handleKeyDown}
-          style={{ touchAction: 'none' }}
-          className="relative flex w-10 cursor-ns-resize items-center justify-center focus:outline-none"
+          data-fader-lane="channel"
+          style={{ touchAction: 'pan-x' }}
+          className="relative flex w-10 items-center justify-center focus:outline-none"
         >
           {/* Groove background */}
           <div className="relative h-full w-2.5 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/10">
@@ -371,11 +377,23 @@ function FaderStrip({
             style={{ bottom: `${Math.round(unityPos * 100)}%` }}
           />
 
-          {/* Tactile fader thumb */}
+          {/* Tactile fader thumb — only this ~44px cap hit target changes the send level */}
+          <div
+            data-testid={`fader-cap-${source.id}`}
+            data-fader-cap="channel"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            style={{
+              bottom: `calc(${Math.round(faderPos * 100)}% - 22px)`,
+              touchAction: 'none',
+            }}
+            className="absolute left-1/2 flex h-11 w-11 -translate-x-1/2 cursor-ns-resize items-center justify-center"
+          >
           <div
             aria-hidden="true"
             style={{
-              bottom: `calc(${Math.round(faderPos * 100)}% - 18px)`,
               borderColor: isDragging ? color.hex : 'rgba(255,255,255,0.22)',
               boxShadow: isDragging
                 ? `0 0 14px ${color.glow}, 0 4px 12px rgba(0,0,0,0.8)`
@@ -385,6 +403,7 @@ function FaderStrip({
           >
             <span className="h-[1.5px] w-4.5 rounded-full bg-white/65" />
             <span className="h-[1px] w-3.5 rounded-full bg-black/70" />
+          </div>
           </div>
         </div>
 
@@ -524,6 +543,7 @@ function GroupFaderStrip({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     const startLevels: Record<string, number> = {};
     for (const id of group.sourceIds) {
@@ -633,7 +653,7 @@ function GroupFaderStrip({
       </div>
 
       {/* Range-filled fader track + average-positioned metallic cap */}
-      <div className="flex flex-1 min-h-[120px] items-stretch justify-center px-2 py-2">
+      <div className="mix-fader-track-section flex flex-1 min-h-[60px] items-stretch justify-center px-2 py-2">
         <div
           ref={trackRef}
           role="slider"
@@ -643,13 +663,10 @@ function GroupFaderStrip({
           aria-valuemax={MIX_EAR_SAFETY_MAX_DB}
           aria-valuenow={metrics.avgDb <= MIX_MIN_LEVEL_DB ? MIX_MIN_LEVEL_DB : metrics.avgDb}
           aria-valuetext={`${formatMixDb(metrics.avgDb)} average (${rangeText})`}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={finishDrag}
-          onPointerCancel={finishDrag}
           onKeyDown={handleKeyDown}
-          style={{ touchAction: 'none' }}
-          className="relative flex w-11 cursor-ns-resize items-center justify-center focus:outline-none"
+          data-fader-lane="group"
+          style={{ touchAction: 'pan-x' }}
+          className="relative flex w-11 items-center justify-center focus:outline-none"
         >
           {/* Subtle wider translucent color band behind metallic cap so range stays visible past cap */}
           <div
@@ -704,12 +721,23 @@ function GroupFaderStrip({
             style={{ bottom: `${Math.round(unityPos * 100)}%` }}
           />
 
-          {/* Average-positioned metallic fader cap */}
+          {/* Average-positioned metallic fader cap — only this ~44px cap hit target moves the group */}
+          <div
+            data-fader-cap="group"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            style={{
+              bottom: `calc(${Math.round(avgPos * 100)}% - 22px)`,
+              touchAction: 'none',
+            }}
+            className="absolute left-1/2 flex h-11 w-11 -translate-x-1/2 cursor-ns-resize items-center justify-center"
+          >
           <div
             aria-hidden="true"
             data-testid={`group-avg-cap-${group.id}`}
             style={{
-              bottom: `calc(${Math.round(avgPos * 100)}% - 18px)`,
               borderColor: isDragging ? color.hex : 'rgba(255,255,255,0.28)',
               boxShadow: isDragging
                 ? `0 0 14px ${color.glow}, 0 4px 12px rgba(0,0,0,0.85)`
@@ -719,6 +747,7 @@ function GroupFaderStrip({
           >
             <span className="h-[1.5px] w-4.5 rounded-full bg-white/75" />
             <span className="h-[1px] w-3.5 rounded-full bg-black/75" />
+          </div>
           </div>
         </div>
       </div>
@@ -828,7 +857,7 @@ export function MasterFaderStripView({
       </div>
 
       {/* Tall vertical master fader track + tactile thumb */}
-      <div className="flex flex-1 min-h-[120px] items-stretch justify-center px-2 py-2">
+      <div className="mix-fader-track-section flex flex-1 min-h-[60px] items-stretch justify-center px-2 py-2">
         <div
           ref={sliderRef}
           role="slider"
@@ -838,13 +867,10 @@ export function MasterFaderStripView({
           aria-valuemax={MIX_EAR_SAFETY_MAX_DB}
           aria-valuenow={masterDb <= MIX_MIN_LEVEL_DB ? MIX_MIN_LEVEL_DB : masterDb}
           aria-valuetext={formatMixDb(masterDb)}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerCancel}
           onKeyDown={onKeyDown}
-          style={{ touchAction: 'none' }}
-          className="relative flex w-11 cursor-ns-resize items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
+          data-fader-lane="master"
+          style={{ touchAction: 'pan-x' }}
+          className="relative flex w-11 items-center justify-center focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40 rounded-lg"
         >
           {/* Groove background */}
           <div className="relative h-full w-3 overflow-hidden rounded-full bg-zinc-900 ring-1 ring-white/15">
@@ -866,11 +892,23 @@ export function MasterFaderStripView({
             style={{ bottom: `${Math.round(unityPos * 100)}%` }}
           />
 
-          {/* Tactile master fader thumb */}
+          {/* Tactile master fader thumb — only this ~44px cap hit target changes the master level */}
+          <div
+            data-testid="master-fader-cap"
+            data-fader-cap="master"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerCancel}
+            style={{
+              bottom: `calc(${Math.round(faderPos * 100)}% - 22px)`,
+              touchAction: 'none',
+            }}
+            className="absolute left-1/2 flex h-11 w-11 -translate-x-1/2 cursor-ns-resize items-center justify-center"
+          >
           <div
             aria-hidden="true"
             style={{
-              bottom: `calc(${Math.round(faderPos * 100)}% - 18px)`,
               borderColor: isDragging ? '#ffffff' : 'rgba(228,228,231,0.5)',
               boxShadow: isDragging
                 ? '0 0 16px rgba(228,228,231,0.45), 0 4px 12px rgba(0,0,0,0.85)'
@@ -880,6 +918,7 @@ export function MasterFaderStripView({
           >
             <span className="h-[1.5px] w-5 rounded-full bg-white/90" />
             <span className="h-[1px] w-3.5 rounded-full bg-black/75" />
+          </div>
           </div>
         </div>
       </div>
@@ -923,42 +962,59 @@ function MasterFaderStrip({
   onDragMaster,
   onCommitMaster,
 }: MasterFaderStripProps) {
-  const draggingRef = useRef<{ pointerId: number } | null>(null);
+  const draggingRef = useRef<{
+    pointerId: number;
+    startClientY: number;
+    startPos: number;
+    startLevelDb: number;
+    lastLevelDb: number;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  const computeDbFromClientY = (clientY: number): number => {
+  // Cap-only relative drag: follow the vertical delta from the grab point.
+  const computeDbFromDelta = (clientY: number): number => {
+    const drag = draggingRef.current;
     const track = sliderRef.current;
-    if (!track) return masterDb;
+    if (!drag || !track) return masterDb;
     const rect = track.getBoundingClientRect();
-    if (rect.height <= 0) return masterDb;
-    const relFromBottom = (rect.bottom - clientY) / rect.height;
-    return faderPositionToSendDb(relFromBottom);
+    if (rect.height <= 0) return drag.startLevelDb;
+    const deltaPos = (drag.startClientY - clientY) / rect.height;
+    const targetPos = Math.max(0, Math.min(1, drag.startPos + deltaPos));
+    return faderPositionToSendDb(targetPos);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    const nextDb = computeDbFromClientY(e.clientY);
-    draggingRef.current = { pointerId: e.pointerId };
+    draggingRef.current = {
+      pointerId: e.pointerId,
+      startClientY: e.clientY,
+      startPos: sendDbToFaderPosition(masterDb),
+      startLevelDb: masterDb,
+      lastLevelDb: masterDb,
+    };
     setIsDragging(true);
-    onDragMaster(nextDb);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = draggingRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     e.preventDefault();
-    const nextDb = computeDbFromClientY(e.clientY);
+    const nextDb = computeDbFromDelta(e.clientY);
+    drag.lastLevelDb = nextDb;
     onDragMaster(nextDb);
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = draggingRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    const finalDb = computeDbFromDelta(e.clientY);
     draggingRef.current = null;
     setIsDragging(false);
-    const finalDb = computeDbFromClientY(e.clientY);
-    void onCommitMaster(finalDb);
+    if (finalDb !== drag.startLevelDb || drag.lastLevelDb !== drag.startLevelDb) {
+      void onCommitMaster(finalDb);
+    }
   };
 
   const nudgeMaster = (deltaDb: number) => {
@@ -1014,6 +1070,7 @@ export interface LiveFaderMixerViewProps extends LiveFaderMixerProps {
   masterSliderRef: React.RefObject<HTMLDivElement | null>;
   onSelectView: (view: MixerViewTab) => void;
   onScrubMinimap: (nextRatio: number) => void;
+  onRailScroll?: (e: React.UIEvent<HTMLDivElement>) => void;
   onOpenChannelConfig: (sourceId: string, anchorEl: HTMLElement) => void;
   onCloseChannelConfig: () => void;
   onOpenCreateGroup: () => void;
@@ -1031,7 +1088,6 @@ export function LiveFaderMixerView({
   meSet,
   activeView,
   scrollRatio,
-  scrollOffsetPx,
   visibleFraction,
   visibleRange,
   activeConfigSourceId,
@@ -1045,6 +1101,7 @@ export function LiveFaderMixerView({
   onOpenBusPicker,
   onSelectView,
   onScrubMinimap,
+  onRailScroll,
   onOpenChannelConfig,
   onCloseChannelConfig,
   onOpenCreateGroup,
@@ -1086,7 +1143,7 @@ export function LiveFaderMixerView({
 
   return (
     <div className="flex h-[100dvh] w-full flex-col bg-black text-white overflow-hidden">
-      {/* Feature 1: Single-Row Top Bar (Chat | Bus pill | All | Groups) */}
+      {/* Feature 1: Single-Row Top Bar (All | Groups | Bus pill | Chat) */}
       <header
         data-testid="mixer-top-bar"
         style={{
@@ -1094,51 +1151,9 @@ export function LiveFaderMixerView({
           gridTemplateColumns: '1fr auto 1fr',
           gap: '8px',
         }}
-        className="shrink-0 items-center border-b border-white/10 bg-[#050507]/95 pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2 pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))] backdrop-blur-md"
+        className="mix-top-bar shrink-0 items-center border-b border-white/10 bg-black pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2 pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))]"
       >
-        {/* Left (justify-self: start): Chat return pill */}
-        <button
-          type="button"
-          data-testid="mixer-chat-button"
-          onClick={onReturnToChat}
-          style={{
-            minHeight: '38px',
-            border: '1px solid rgba(255,255,255,0.12)',
-            background: 'rgba(255,255,255,0.08)',
-          }}
-          className="justify-self-start inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 active:scale-95 transition cursor-pointer whitespace-nowrap"
-        >
-          <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-          <span>Chat</span>
-        </button>
-
-        {/* Center (justify-self: center): Tappable Bus pill -> Bus 1–16 picker */}
-        <button
-          type="button"
-          data-testid="mixer-bus-pill"
-          aria-label="Select Your Mix"
-          aria-haspopup="dialog"
-          onClick={onOpenBusPicker}
-          style={{ borderColor: busColor.rim }}
-          className="justify-self-center inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border bg-white/[0.04] px-2.5 py-1.5 text-xs sm:text-sm font-semibold text-zinc-100 hover:bg-white/10 active:scale-[0.98] transition cursor-pointer"
-        >
-          <span
-            aria-hidden="true"
-            data-testid="mixer-bus-color-dot"
-            className="h-2.5 w-2.5 shrink-0 rounded-full"
-            style={{
-              backgroundColor: busColor.hex,
-              boxShadow: `0 0 6px ${busColor.glow}`,
-            }}
-          />
-          <span className="truncate">
-            {bus.name}
-            <span className="text-zinc-400"> · Bus {bus.busIndex}</span>
-          </span>
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-        </button>
-
-        {/* Right (justify-self: end): All | Groups segmented toggle */}
+        {/* Left (justify-self: start): All | Groups segmented toggle */}
         <div
           role="group"
           aria-label="Mixer view"
@@ -1150,7 +1165,7 @@ export function LiveFaderMixerView({
             background: '#07070a',
             border: '1px solid rgba(255,255,255,0.10)',
           }}
-          className="justify-self-end inline-flex shrink-0 items-center gap-0.5"
+          className="justify-self-start inline-flex shrink-0 items-center gap-0.5"
         >
           <button
             type="button"
@@ -1204,6 +1219,48 @@ export function LiveFaderMixerView({
             )}
           </button>
         </div>
+        {/* Center (justify-self: center): Tappable Bus pill -> Bus 1–16 picker */}
+        <button
+          type="button"
+          data-testid="mixer-bus-pill"
+          aria-label="Select Your Mix"
+          aria-haspopup="dialog"
+          onClick={onOpenBusPicker}
+          style={{ borderColor: busColor.rim }}
+          className="justify-self-center inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border bg-white/[0.04] px-2.5 py-1.5 text-xs sm:text-sm font-semibold text-zinc-100 hover:bg-white/10 active:scale-[0.98] transition cursor-pointer"
+        >
+          <span
+            aria-hidden="true"
+            data-testid="mixer-bus-color-dot"
+            className="h-2.5 w-2.5 shrink-0 rounded-full"
+            style={{
+              backgroundColor: busColor.hex,
+              boxShadow: `0 0 6px ${busColor.glow}`,
+            }}
+          />
+          <span className="truncate">
+            {bus.name}
+            <span className="text-zinc-400"> · Bus {bus.busIndex}</span>
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+        </button>
+
+        {/* Right (justify-self: end): Chat return pill — same thumb spot as the Chat view Mix button */}
+        <button
+          type="button"
+          data-testid="mixer-chat-button"
+          onClick={onReturnToChat}
+          style={{
+            minHeight: '38px',
+            border: '1px solid rgba(255,255,255,0.12)',
+            background: 'rgba(255,255,255,0.08)',
+          }}
+          className="justify-self-end inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 active:scale-95 transition cursor-pointer whitespace-nowrap"
+        >
+          <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+          <span>Chat</span>
+        </button>
+
       </header>
 
       {/* Main Mixer Area */}
@@ -1231,21 +1288,19 @@ export function LiveFaderMixerView({
         </main>
       ) : (
         <>
-          {/* Locked Horizontal Fader Rail (horizontal swipe disabled; driven solely by minimap) */}
+          {/* Horizontal Fader Rail: native swipe/scroll, synced both ways with the bottom minimap */}
           <main
             ref={railViewportRef}
             aria-label="Live Fader Mixer"
             data-testid="fader-rail-viewport"
-            style={{ touchAction: 'none' }}
-            className="mix-fader-rail-locked relative flex-1 min-h-0 overflow-x-hidden overflow-y-hidden pt-2 pb-2 pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))]"
+            onScroll={onRailScroll}
+            style={{ touchAction: 'pan-x' }}
+            className="mix-fader-rail relative flex-1 min-h-0 overflow-x-auto overflow-y-hidden pt-2 pb-2 pl-[calc(10px+env(safe-area-inset-left))] pr-[calc(10px+env(safe-area-inset-right))]"
           >
             <div
               ref={railTrackRef}
               data-testid="fader-rail-track"
-              style={{
-                transform: `translate3d(${-scrollOffsetPx}px, 0, 0)`,
-              }}
-              className="flex h-full w-max items-stretch gap-2 will-change-transform"
+              className="flex h-full w-max items-stretch gap-2"
             >
               {activeView === 'all' ? (
                 <>
@@ -1516,17 +1571,48 @@ export function LiveFaderMixer(props: LiveFaderMixerProps) {
     };
   }, [visibleSources.length, effectiveTrackW, effectiveViewportW, scrollOffsetPx]);
 
+  const scrollRatioRef = useRef(scrollRatioByView);
+  scrollRatioRef.current = scrollRatioByView;
+
+  const railMaxScroll = (vp: HTMLDivElement): number =>
+    Math.max(0, vp.scrollWidth - vp.clientWidth);
+
   const handleScrubMinimap = useCallback(
     (nextRatio: number) => {
       setActiveConfigSourceId(null);
       setActiveConfigAnchor(null);
+      const clamped = Math.max(0, Math.min(1, nextRatio));
+      const vp = railViewportRef.current;
+      if (vp) {
+        vp.scrollLeft = clamped * railMaxScroll(vp);
+      }
       setScrollRatioByView((prev) => ({
         ...prev,
-        [activeView]: Math.max(0, Math.min(1, nextRatio)),
+        [activeView]: clamped,
       }));
     },
     [activeView],
   );
+
+  const handleRailScroll = useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const vp = e.currentTarget;
+      const max = railMaxScroll(vp);
+      const ratio = max > 0 ? Math.max(0, Math.min(1, vp.scrollLeft / max)) : 0;
+      setScrollRatioByView((prev) =>
+        Math.abs(prev[activeView] - ratio) < 0.0005 ? prev : { ...prev, [activeView]: ratio },
+      );
+    },
+    [activeView],
+  );
+
+  // Restore the saved horizontal position for this view when the rail mounts or the view switches.
+  useEffect(() => {
+    const vp = railViewportRef.current;
+    if (!vp) return;
+    const ratio = scrollRatioRef.current[activeView] ?? 0;
+    vp.scrollLeft = ratio * railMaxScroll(vp);
+  }, [activeView, visibleSources.length, customGroups.length]);
 
   const handleOpenChannelConfig = useCallback((sourceId: string, anchorEl: HTMLElement) => {
     setActiveConfigSourceId((prev) => {
@@ -1585,6 +1671,7 @@ export function LiveFaderMixer(props: LiveFaderMixerProps) {
       masterSliderRef={masterSliderRef}
       onSelectView={setActiveView}
       onScrubMinimap={handleScrubMinimap}
+      onRailScroll={handleRailScroll}
       onOpenChannelConfig={handleOpenChannelConfig}
       onCloseChannelConfig={handleCloseChannelConfig}
       onOpenCreateGroup={handleOpenCreateGroup}
