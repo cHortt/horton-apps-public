@@ -158,6 +158,24 @@ export class MockWingServer {
       ae_data?: Record<string, unknown>;
     };
     const ae = structuredClone(parsed.ae_data ?? {});
+    for (const kind of ['ch', 'aux'] as const) {
+      const bank = ae[kind] as Record<string, Record<string, unknown>> | undefined;
+      if (!bank || typeof bank !== 'object') continue;
+      for (const strip of Object.values(bank)) {
+        if (!strip || typeof strip !== 'object') continue;
+        const sends = strip.send as Record<string, Record<string, unknown>> | undefined;
+        if (!sends || typeof sends !== 'object') continue;
+        for (const send of Object.values(sends)) {
+          if (!send || typeof send !== 'object') continue;
+          if (typeof send.pan !== 'number' || !Number.isFinite(send.pan)) {
+            send.pan = 0;
+          }
+          if (send.mode !== 'PRE' && send.mode !== 'POST') {
+            send.mode = 'PRE';
+          }
+        }
+      }
+    }
     this.rootTree = {
       ...ae,
       $syscfg: {

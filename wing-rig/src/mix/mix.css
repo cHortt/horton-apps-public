@@ -33,14 +33,14 @@
   font-family: var(--font-display);
 }
 
-/* Responsive WING-Q-style fader bank:
-   - Portrait phone (~375-430px): 4 to 5 vertical strips visible with smooth horizontal swipe
+/* Responsive WING-Q-style fader rail (horizontal swipe locked; scrubbed via bottom minimap):
+   - Portrait phone (~375-430px): 4 to 5 vertical strips visible
    - Landscape phone / tablet / desktop: naturally expands to 8+ strips visible */
-.mix-fader-bank {
-  scroll-behavior: smooth;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+.mix-fader-rail-locked {
+  overflow-x: hidden;
+  overflow-y: hidden;
+  touch-action: none;
+  overscroll-behavior-x: none;
 }
 
 .mix-fader-strip {

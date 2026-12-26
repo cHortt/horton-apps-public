@@ -3,11 +3,9 @@
  *
  * Enforced on the bridge (and mirrored in the client/demo engine):
  * Musicians may ONLY write:
- *   - Send paths (chat, Quick Actions, and manual send faders):
- *       - ch.<1..40>.send.<selectedBus>.lvl
- *       - ch.<1..40>.send.<selectedBus>.on
- *       - aux.<1..8>.send.<selectedBus>.lvl
- *       - aux.<1..8>.send.<selectedBus>.on
+ *   - Send paths (chat, Quick Actions, and manual send faders / pan / tap mode):
+ *       - ch.<1..40>.send.<selectedBus>.(lvl|on|pan|mode)
+ *       - aux.<1..8>.send.<selectedBus>.(lvl|on|pan|mode)
  *   - Manual bus master fader (Live Fader Mixer manual control ONLY — never chat/Quick Actions):
  *       - bus.<selectedBus>.fdr  (enforcing -90..+3 dB ear-safety ceiling, plus -∞)
  *
@@ -16,7 +14,7 @@
  * is strictly rejected.
  */
 
-import type { MixSourceKind } from './types';
+import type { MixSendMode, MixSourceKind } from './types';
 
 export const MIX_MAX_BUS_INDEX = 16;
 export const MIX_MAX_CH_INDEX = 40;
@@ -32,6 +30,13 @@ export const MIX_MIN_LEVEL_DB = -90;
 export const MIX_INFINITY_DB = -144;
 /** Absolute hardware ceiling allowed ONLY when restoring pre-existing console values via undo/reset */
 export const MIX_RESTORE_MAX_DB = 10;
+/** Stereo send pan bounds (-100 = L100, 0 = C, +100 = R100) */
+export const MIX_PAN_MIN = -100;
+export const MIX_PAN_MAX = 100;
+/** Valid Behringer WING native send mode enum values */
+export const MIX_SEND_MODES: readonly MixSendMode[] = ['PRE', 'POST'] as const;
+
+export type MusicianSendParam = 'lvl' | 'on' | 'pan' | 'mode';
 
 export interface ParsedMusicianSendPath {
   /** Normalized Behringer WING dot path, e.g. "ch.11.send.3.lvl" */
@@ -39,7 +44,7 @@ export interface ParsedMusicianSendPath {
   kind: MixSourceKind;
   index: number;
   busIndex: number;
-  param: 'lvl' | 'on';
+  param: MusicianSendParam;
   sourceId: string;
 }
 
@@ -81,7 +86,7 @@ export type SandboxMasterValidationResult =
       error: string;
     };
 
-const STRICT_SEND_PATH_RE = /^(ch|aux)[./]([1-9]\d*)[./]send[./]([1-9]\d*)[./](lvl|on)$/;
+const STRICT_SEND_PATH_RE = /^(ch|aux)[./]([1-9]\d*)[./]send[./]([1-9]\d*)[./](lvl|on|pan|mode)$/;
 const STRICT_MASTER_PATH_RE = /^bus[./]([1-9]\d*)[./]fdr$/;
 
 /**
@@ -94,6 +99,23 @@ export function isValidBusIndex(busIndex: unknown): busIndex is number {
     busIndex >= 1 &&
     busIndex <= MIX_MAX_BUS_INDEX
   );
+}
+
+/**
+ * Validates that a value is a Behringer WING native send mode ('PRE' | 'POST').
+ */
+export function isValidMixSendMode(value: unknown): value is MixSendMode {
+  return value === 'PRE' || value === 'POST';
+}
+
+/**
+ * Clamps a stereo send pan value to the valid integer range [-100, 100].
+ * Non-finite inputs fall back safely to center (0).
+ */
+export function clampMusicianPan(pan: number): number {
+  if (!Number.isFinite(pan)) return 0;
+  const rounded = Math.round(Math.max(MIX_PAN_MIN, Math.min(MIX_PAN_MAX, pan)));
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 /**
@@ -116,7 +138,7 @@ export function buildMusicianSendPath(
   kind: MixSourceKind,
   index: number,
   busIndex: number,
-  param: 'lvl' | 'on',
+  param: MusicianSendParam,
 ): string {
   if (!isValidBusIndex(busIndex)) {
     throw new Error(`Invalid bus index: ${String(busIndex)}`);
@@ -314,14 +336,14 @@ export function validateMusicianPath(
     return {
       ok: false,
       code: 'PATH_FORBIDDEN',
-      error: `Path "${rawPath}" is forbidden: musicians may only adjust ch/aux send lvl or on.`,
+      error: `Path "${rawPath}" is forbidden: musicians may only adjust ch/aux send lvl, on, pan, or mode.`,
     };
   }
 
   const kind = match[1] as MixSourceKind;
   const index = Number.parseInt(match[2], 10);
   const pathBus = Number.parseInt(match[3], 10);
-  const param = match[4] as 'lvl' | 'on';
+  const param = match[4] as MusicianSendParam;
 
   const maxIndex = kind === 'ch' ? MIX_MAX_CH_INDEX : MIX_MAX_AUX_INDEX;
   if (!Number.isInteger(index) || index < 1 || index > maxIndex) {
@@ -394,6 +416,35 @@ export function validateMusicianWrite(
         ok: false,
         code: 'INVALID_VALUE',
         error: `Send ON parameter "${pathCheck.parsed.normalizedPath}" requires a boolean value.`,
+      };
+    }
+    return pathCheck;
+  }
+
+  if (param === 'pan') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        error: `Send pan "${pathCheck.parsed.normalizedPath}" requires a finite numeric value (${MIX_PAN_MIN}..${MIX_PAN_MAX}).`,
+      };
+    }
+    if (value < MIX_PAN_MIN || value > MIX_PAN_MAX) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        error: `Send pan ${value} is outside allowed range (${MIX_PAN_MIN}..+${MIX_PAN_MAX}).`,
+      };
+    }
+    return pathCheck;
+  }
+
+  if (param === 'mode') {
+    if (!isValidMixSendMode(value)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        error: `Send mode "${pathCheck.parsed.normalizedPath}" must be "PRE" or "POST".`,
       };
     }
     return pathCheck;

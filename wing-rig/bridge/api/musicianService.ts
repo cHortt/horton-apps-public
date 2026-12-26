@@ -21,12 +21,15 @@ import {
   buildMusicianMasterPath,
   buildMusicianSendPath,
   clampMusicianFaderLevelDb,
+  clampMusicianPan,
   isValidBusIndex,
+  isValidMixSendMode,
   validateMusicianMasterPath,
   validateMusicianMasterWrite,
   validateMusicianPath,
   validateMusicianWrite,
 } from '../../src/mix/sandbox';
+import { formatPanLabel } from '../../src/mix/customGroups';
 import { formatMixDb } from '../../src/mix/wingColors';
 import type {
   MixActionResponse,
@@ -37,6 +40,7 @@ import type {
   MixHistoryEntry,
   MixIntentResolver,
   MixOrigin,
+  MixSendMode,
   MixSendState,
   MixSourceInfo,
   MixSourceKind,
@@ -305,6 +309,10 @@ export class MusicianMixService {
           handle.getParameterValue(`${kind}.${i}.send.${busIndex}.lvl`) ?? sendNode?.lvl;
         const onRaw =
           handle.getParameterValue(`${kind}.${i}.send.${busIndex}.on`) ?? sendNode?.on;
+        const panRaw =
+          handle.getParameterValue(`${kind}.${i}.send.${busIndex}.pan`) ?? sendNode?.pan;
+        const modeRaw =
+          handle.getParameterValue(`${kind}.${i}.send.${busIndex}.mode`) ?? sendNode?.mode;
 
         const sourceId = `${kind}:${i}`;
         sends[sourceId] = {
@@ -313,6 +321,8 @@ export class MusicianMixService {
           index: i,
           levelDb: roundDb(asNumber(lvlRaw, MIX_INFINITY_DB)),
           on: asBoolean(onRaw, false),
+          pan: clampMusicianPan(asNumber(panRaw, 0)),
+          mode: isValidMixSendMode(modeRaw) ? modeRaw : 'PRE',
         };
       }
     };
@@ -354,6 +364,14 @@ export class MusicianMixService {
               const parsed = validateMusicianPath(ch.path, entry.busIndex ?? 0);
               if (!parsed.ok) return null;
               const src = sourcesById.get(parsed.parsed.sourceId);
+              const fallbackVal = (
+                raw: WingPrimitiveValue | undefined,
+              ): number | boolean | MixSendMode => {
+                if (parsed.parsed.param === 'on') return typeof raw === 'boolean' ? raw : false;
+                if (parsed.parsed.param === 'pan') return typeof raw === 'number' ? raw : 0;
+                if (parsed.parsed.param === 'mode') return isValidMixSendMode(raw) ? raw : 'PRE';
+                return typeof raw === 'number' ? raw : MIX_INFINITY_DB;
+              };
               return {
                 sourceId: parsed.parsed.sourceId,
                 kind: parsed.parsed.kind,
@@ -362,18 +380,8 @@ export class MusicianMixService {
                 col: src?.col ?? 1,
                 path: parsed.parsed.normalizedPath,
                 param: parsed.parsed.param,
-                before:
-                  typeof ch.before === 'number' || typeof ch.before === 'boolean'
-                    ? ch.before
-                    : parsed.parsed.param === 'on'
-                      ? false
-                      : MIX_INFINITY_DB,
-                after:
-                  typeof ch.after === 'number' || typeof ch.after === 'boolean'
-                    ? ch.after
-                    : parsed.parsed.param === 'on'
-                      ? false
-                      : MIX_INFINITY_DB,
+                before: fallbackVal(ch.before),
+                after: fallbackVal(ch.after),
               };
             })
             .filter((x): x is MixChangeSummary => x !== null);
@@ -451,7 +459,7 @@ export class MusicianMixService {
   }
 
   /**
-   * Direct send write (used by live fader drags, ON toggles, and direct REST/WS calls).
+   * Direct send write (used by live fader drags, ON toggles, pan/mode config, and direct REST/WS calls).
    * Validates strictly through the Hard Per-Bus Sandbox Validator before writing to TCP 2222.
    */
   async setSend(
@@ -461,6 +469,8 @@ export class MusicianMixService {
       index: number;
       levelDb?: number;
       on?: boolean;
+      pan?: unknown;
+      mode?: unknown;
       commit?: boolean;
       dragStartLevelDb?: number;
       origin?: MixOrigin;
@@ -526,7 +536,7 @@ export class MusicianMixService {
     const origin = input.origin ?? 'fader';
     const shouldLogHistory = input.commit !== false && origin !== 'fader';
 
-    const writes: Array<{ path: string; value: number | boolean }> = [];
+    const writes: Array<{ path: string; value: string | number | boolean }> = [];
     const mixChanges: MixChangeSummary[] = [];
     const auditChanges: BridgeAuditChange[] = [];
 
@@ -650,13 +660,126 @@ export class MusicianMixService {
       }
     }
 
+    if (input.pan !== undefined) {
+      let path: string;
+      try {
+        path = buildMusicianSendPath(input.kind, input.index, busIndex, 'pan');
+      } catch (err) {
+        return {
+          ok: false,
+          status: 400,
+          busIndex,
+          code: 'OUT_OF_RANGE',
+          error: err instanceof Error ? err.message : 'Invalid channel index.',
+        };
+      }
+
+      const check = validateMusicianWrite(path, input.pan, busIndex, {
+        consoleRole: handle.role,
+        consoleNodeId: handle.consoleNodeId,
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          status: check.code === 'INVALID_VALUE' ? 400 : 403,
+          busIndex,
+          code: check.code,
+          error: check.error,
+        };
+      }
+
+      const targetPan = clampMusicianPan(input.pan as number);
+      const liveBefore = clampMusicianPan(asNumber(handle.getParameterValue(path), 0));
+      writes.push({ path: check.parsed.normalizedPath, value: targetPan });
+
+      if (shouldLogHistory && liveBefore !== targetPan) {
+        const sourceName = src?.name ?? `${input.kind.toUpperCase()} ${input.index}`;
+        const summary = `${sourceName} → Bus ${busIndex} Pan ${formatPanLabel(liveBefore)} → ${formatPanLabel(targetPan)}`;
+        mixChanges.push({
+          sourceId,
+          kind: input.kind,
+          index: input.index,
+          sourceName,
+          col: src?.col ?? 1,
+          path: check.parsed.normalizedPath,
+          param: 'pan',
+          before: liveBefore,
+          after: targetPan,
+        });
+        auditChanges.push({
+          consoleNodeId: handle.consoleNodeId,
+          path: check.parsed.normalizedPath,
+          before: liveBefore,
+          after: targetPan,
+          summary,
+        });
+      }
+    }
+
+    if (input.mode !== undefined) {
+      let path: string;
+      try {
+        path = buildMusicianSendPath(input.kind, input.index, busIndex, 'mode');
+      } catch (err) {
+        return {
+          ok: false,
+          status: 400,
+          busIndex,
+          code: 'OUT_OF_RANGE',
+          error: err instanceof Error ? err.message : 'Invalid channel index.',
+        };
+      }
+
+      const check = validateMusicianWrite(path, input.mode, busIndex, {
+        consoleRole: handle.role,
+        consoleNodeId: handle.consoleNodeId,
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          status: check.code === 'INVALID_VALUE' ? 400 : 403,
+          busIndex,
+          code: check.code,
+          error: check.error,
+        };
+      }
+
+      const targetMode = input.mode as MixSendMode;
+      const liveBeforeRaw = handle.getParameterValue(path);
+      const liveBefore: MixSendMode = isValidMixSendMode(liveBeforeRaw) ? liveBeforeRaw : 'PRE';
+      writes.push({ path: check.parsed.normalizedPath, value: targetMode });
+
+      if (shouldLogHistory && liveBefore !== targetMode) {
+        const sourceName = src?.name ?? `${input.kind.toUpperCase()} ${input.index}`;
+        const summary = `${sourceName} → Bus ${busIndex} Mode ${liveBefore} → ${targetMode}`;
+        mixChanges.push({
+          sourceId,
+          kind: input.kind,
+          index: input.index,
+          sourceName,
+          col: src?.col ?? 1,
+          path: check.parsed.normalizedPath,
+          param: 'mode',
+          before: liveBefore,
+          after: targetMode,
+        });
+        auditChanges.push({
+          consoleNodeId: handle.consoleNodeId,
+          path: check.parsed.normalizedPath,
+          before: liveBefore,
+          after: targetMode,
+          summary,
+        });
+      }
+    }
+
     if (writes.length === 0) {
       return {
         ok: false,
         status: 400,
         busIndex,
         code: 'NO_CHANGES',
-        error: 'Provide levelDb and/or on to update a bus send.',
+        error: 'Provide levelDb, on, pan, and/or mode to update a bus send.',
       };
     }
 
@@ -677,11 +800,18 @@ export class MusicianMixService {
         origin === 'quick-action' ? 'musician.quick_action' : 'musician.chat';
       const requestText = input.requestText?.trim() || auditChanges[0].summary;
       const summary = mixChanges
-        .map((c) =>
-          c.param === 'lvl'
-            ? `${c.sourceName} ${formatMixDb(c.before as number)} → ${formatMixDb(c.after as number)}`
-            : `${c.sourceName} ${c.after ? 'ON' : 'OFF'}`,
-        )
+        .map((c) => {
+          if (c.param === 'lvl') {
+            return `${c.sourceName} ${formatMixDb(c.before as number)} → ${formatMixDb(c.after as number)}`;
+          }
+          if (c.param === 'pan') {
+            return `${c.sourceName} Pan ${formatPanLabel(c.before as number)} → ${formatPanLabel(c.after as number)}`;
+          }
+          if (c.param === 'mode') {
+            return `${c.sourceName} Mode ${String(c.after)}`;
+          }
+          return `${c.sourceName} ${c.after ? 'ON' : 'OFF'}`;
+        })
         .join(', ');
 
       const auditEntry = this.adapter.auditLog.append({
@@ -1148,12 +1278,18 @@ export class MusicianMixService {
     const sources = this.extractSources(handle.getAeData());
     const sourcesById = new Map(sources.map((s) => [s.id, s]));
 
-    const writes: Array<{ path: string; value: number | boolean }> = [];
+    const writes: Array<{ path: string; value: string | number | boolean }> = [];
     const mixChanges: MixChangeSummary[] = [];
     const auditChanges: BridgeAuditChange[] = [];
 
     for (const ch of target.changes) {
-      if (typeof ch.before !== 'number' && typeof ch.before !== 'boolean') continue;
+      if (
+        typeof ch.before !== 'number' &&
+        typeof ch.before !== 'boolean' &&
+        !isValidMixSendMode(ch.before)
+      ) {
+        continue;
+      }
       const check = validateMusicianWrite(ch.path, ch.before, busIndex, {
         allowRestoreCeiling: true,
         consoleRole: handle.role,
@@ -1174,6 +1310,23 @@ export class MusicianMixService {
       const sourceName = src?.name ?? check.parsed.sourceId.toUpperCase();
 
       writes.push({ path: check.parsed.normalizedPath, value: ch.before });
+      const normalizedCur: number | boolean | MixSendMode =
+        check.parsed.param === 'on'
+          ? typeof cur === 'boolean'
+            ? cur
+            : false
+          : check.parsed.param === 'pan'
+            ? typeof cur === 'number'
+              ? cur
+              : 0
+            : check.parsed.param === 'mode'
+              ? isValidMixSendMode(cur)
+                ? cur
+                : 'PRE'
+              : typeof cur === 'number'
+                ? cur
+                : MIX_INFINITY_DB;
+
       mixChanges.push({
         sourceId: check.parsed.sourceId,
         kind: check.parsed.kind,
@@ -1182,12 +1335,7 @@ export class MusicianMixService {
         col: src?.col ?? 1,
         path: check.parsed.normalizedPath,
         param: check.parsed.param,
-        before:
-          typeof cur === 'number' || typeof cur === 'boolean'
-            ? cur
-            : check.parsed.param === 'on'
-              ? false
-              : MIX_INFINITY_DB,
+        before: normalizedCur,
         after: ch.before,
       });
       auditChanges.push({
@@ -1295,7 +1443,7 @@ export class MusicianMixService {
       };
     }
 
-    const writes: Array<{ path: string; value: number | boolean }> = [];
+    const writes: Array<{ path: string; value: string | number | boolean }> = [];
     const mixChanges: MixChangeSummary[] = [];
     const auditChanges: BridgeAuditChange[] = [];
 
@@ -1361,6 +1509,66 @@ export class MusicianMixService {
             before: curSend.on,
             after: baseSend.on,
             summary: `Reset ${sourceName} → Bus ${busIndex} ${baseSend.on ? 'ON' : 'OFF'}`,
+          });
+        }
+      }
+
+      if (curSend.pan !== baseSend.pan) {
+        const path = buildMusicianSendPath(baseSend.kind, baseSend.index, busIndex, 'pan');
+        const check = validateMusicianWrite(path, baseSend.pan, busIndex, {
+          allowRestoreCeiling: true,
+          consoleRole: handle.role,
+          consoleNodeId: handle.consoleNodeId,
+        });
+        if (check.ok) {
+          writes.push({ path: check.parsed.normalizedPath, value: baseSend.pan });
+          mixChanges.push({
+            sourceId,
+            kind: baseSend.kind,
+            index: baseSend.index,
+            sourceName,
+            col: src?.col ?? 1,
+            path: check.parsed.normalizedPath,
+            param: 'pan',
+            before: curSend.pan,
+            after: baseSend.pan,
+          });
+          auditChanges.push({
+            consoleNodeId: handle.consoleNodeId,
+            path: check.parsed.normalizedPath,
+            before: curSend.pan,
+            after: baseSend.pan,
+            summary: `Reset ${sourceName} → Bus ${busIndex} Pan ${formatPanLabel(curSend.pan)} → ${formatPanLabel(baseSend.pan)}`,
+          });
+        }
+      }
+
+      if (curSend.mode !== baseSend.mode) {
+        const path = buildMusicianSendPath(baseSend.kind, baseSend.index, busIndex, 'mode');
+        const check = validateMusicianWrite(path, baseSend.mode, busIndex, {
+          allowRestoreCeiling: true,
+          consoleRole: handle.role,
+          consoleNodeId: handle.consoleNodeId,
+        });
+        if (check.ok) {
+          writes.push({ path: check.parsed.normalizedPath, value: baseSend.mode });
+          mixChanges.push({
+            sourceId,
+            kind: baseSend.kind,
+            index: baseSend.index,
+            sourceName,
+            col: src?.col ?? 1,
+            path: check.parsed.normalizedPath,
+            param: 'mode',
+            before: curSend.mode,
+            after: baseSend.mode,
+          });
+          auditChanges.push({
+            consoleNodeId: handle.consoleNodeId,
+            path: check.parsed.normalizedPath,
+            before: curSend.mode,
+            after: baseSend.mode,
+            summary: `Reset ${sourceName} → Bus ${busIndex} Mode ${curSend.mode} → ${baseSend.mode}`,
           });
         }
       }

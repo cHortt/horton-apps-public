@@ -199,12 +199,16 @@ export function createDemoBusSnapshot(
         index: src.index,
         levelDb: MIX_INFINITY_DB,
         on: false,
+        pan: 0,
+        mode: 'PRE',
       };
       continue;
     }
 
     let levelDb = -10;
     let on = true;
+    let pan = 0;
+    let mode: 'PRE' | 'POST' = 'PRE';
     const lower = src.name.toLowerCase();
 
     if (meIds.has(src.id)) {
@@ -225,16 +229,47 @@ export function createDemoBusSnapshot(
       levelDb = busIndex === 6 ? -4.0 : -7.5;
     } else if (lower.includes('acoustic')) {
       levelDb = -6.5;
+      pan = -20;
     } else if (lower.includes('electric gtr 1')) {
       levelDb = -7.0;
+      pan = -35;
     } else if (lower.includes('electric gtr 2')) {
       levelDb = -9.5;
+      pan = 35;
+    } else if (lower.includes('bgv 1')) {
+      levelDb = -9.0;
+      pan = -25;
+    } else if (lower.includes('bgv 2')) {
+      levelDb = -9.0;
+      pan = 25;
     } else if (lower.includes('bgv')) {
       levelDb = -9.0;
+    } else if (lower.includes('hi-hat')) {
+      levelDb = -12.0;
+      pan = -30;
+    } else if (lower.includes('rack tom')) {
+      levelDb = -12.0;
+      pan = -20;
+    } else if (lower.includes('floor tom')) {
+      levelDb = -12.0;
+      pan = 30;
+    } else if (lower.includes('percussion')) {
+      levelDb = -12.0;
+      pan = 25;
+    } else if (lower.includes('drum room')) {
+      levelDb = -12.0;
+      mode = 'POST';
+    } else if (lower.includes('choir')) {
+      levelDb = -10.0;
+      mode = 'POST';
     } else if (lower.includes('tracks')) {
       levelDb = -10.5;
     } else if (lower.includes('ambient')) {
       levelDb = -14.0;
+      mode = 'POST';
+    } else if (lower.includes('fx return')) {
+      levelDb = -12.0;
+      mode = 'POST';
     } else if (lower.includes('backup') || lower.includes('media')) {
       levelDb = -24.0;
       on = false;
@@ -254,6 +289,8 @@ export function createDemoBusSnapshot(
       index: src.index,
       levelDb,
       on,
+      pan,
+      mode,
     };
   }
 

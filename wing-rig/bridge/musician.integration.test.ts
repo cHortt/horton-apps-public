@@ -494,6 +494,15 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     });
     expect(sendRes.status).toBe(403);
 
+    const panModeRes = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, pan: -35, mode: 'PRE' }),
+    });
+    expect(panModeRes.status).toBe(403);
+    const panModeBody = (await panModeRes.json()) as MixActionResponse;
+    expect(panModeBody.code).toBe('READ_ONLY_ENFORCED');
+
     const masterRes = await fetch(`${baseUrl}/api/mix/bus/3/master`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -502,6 +511,136 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     expect(masterRes.status).toBe(403);
     const masterBody = (await masterRes.json()) as MixActionResponse;
     expect(masterBody.code).toBe('READ_ONLY_ENFORCED');
+
+    await ws.close();
+  });
+
+  it('reads and writes per-channel stereo pan (-100..100) and send mode (PRE/POST) via HTTP & WS with strict bus-scoped sandbox, FOH isolation, and reset support', async () => {
+    const dataDir = makeTmpDir();
+    const { port, ws } = await startDualConsoleBridge({ readOnly: false, dataDir });
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Initial Bus 3 and Bus 4 snapshots include pan and mode for all 48 sources
+    const initBus3 = (
+      (await (await fetch(`${baseUrl}/api/mix/bus/3`)).json()) as { snapshot: MixBusSnapshot }
+    ).snapshot;
+    const initBus4 = (
+      (await (await fetch(`${baseUrl}/api/mix/bus/4`)).json()) as { snapshot: MixBusSnapshot }
+    ).snapshot;
+
+    expect(typeof initBus3.sends['ch:1'].pan).toBe('number');
+    expect(['PRE', 'POST']).toContain(initBus3.sends['ch:1'].mode);
+    expect(typeof initBus3.sends['aux:1'].pan).toBe('number');
+    expect(['PRE', 'POST']).toContain(initBus3.sends['aux:1'].mode);
+
+    const startCh1Pan = initBus3.sends['ch:1'].pan;
+    const startCh1Mode = initBus3.sends['ch:1'].mode;
+    const nextCh1Mode = startCh1Mode === 'PRE' ? 'POST' : 'PRE';
+    const bus4Ch1PanBefore = initBus4.sends['ch:1'].pan;
+    const bus4Ch1ModeBefore = initBus4.sends['ch:1'].mode;
+
+    // 2. Write pan (-35) and mode via WS mix_set_send
+    ws.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'req-pan-mode-ws',
+        busIndex: 3,
+        kind: 'ch',
+        index: 1,
+        pan: -35,
+        mode: nextCh1Mode,
+        commit: true,
+        origin: 'fader',
+      }),
+    );
+    const wsRes = await ws.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'req-pan-mode-ws',
+    );
+    expect(wsRes.type).toBe('mix_action_result');
+    if (wsRes.type === 'mix_action_result') {
+      expect(wsRes.result.ok).toBe(true);
+      expect(wsRes.result.historyEntry).toBeUndefined(); // manual fader/popover config not logged to chat undo
+      expect(wsRes.result.snapshot!.sends['ch:1'].pan).toBe(-35);
+      expect(wsRes.result.snapshot!.sends['ch:1'].mode).toBe(nextCh1Mode);
+    }
+
+    // 3. Write aux pan (+40) and mode ('PRE') via HTTP POST /api/mix/bus/3/send
+    const auxHttpRes = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'aux',
+        index: 1,
+        pan: 40,
+        mode: 'PRE',
+        origin: 'fader',
+        commit: true,
+      }),
+    });
+    expect(auxHttpRes.status).toBe(200);
+    const auxHttpBody = (await auxHttpRes.json()) as MixActionResponse;
+    expect(auxHttpBody.ok).toBe(true);
+    expect(auxHttpBody.snapshot!.sends['aux:1'].pan).toBe(40);
+    expect(auxHttpBody.snapshot!.sends['aux:1'].mode).toBe('PRE');
+
+    // 4. Reject out-of-range pan, invalid mode, and cross-bus pan/mode paths
+    const badPanHigh = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, pan: 120 }),
+    });
+    expect(badPanHigh.status).toBe(400);
+    expect(((await badPanHigh.json()) as MixActionResponse).code).toBe('INVALID_VALUE');
+
+    const badPanLow = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, pan: -105 }),
+    });
+    expect(badPanLow.status).toBe(400);
+
+    const badMode = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, mode: 'TAP' }),
+    });
+    expect(badMode.status).toBe(400);
+    expect(((await badMode.json()) as MixActionResponse).code).toBe('INVALID_VALUE');
+
+    const crossBusPan = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, pan: 20, path: 'ch.1.send.4.pan' }),
+    });
+    expect(crossBusPan.status).toBe(403);
+    expect(((await crossBusPan.json()) as MixActionResponse).code).toBe('CROSS_BUS_FORBIDDEN');
+
+    const crossBusMode = await fetch(`${baseUrl}/api/mix/bus/3/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'ch', index: 1, mode: 'PRE', path: 'ch.1.send.4.mode' }),
+    });
+    expect(crossBusMode.status).toBe(403);
+    expect(((await crossBusMode.json()) as MixActionResponse).code).toBe('CROSS_BUS_FORBIDDEN');
+
+    // 5. Bus 4 remains completely untouched
+    const afterBus4 = (
+      (await (await fetch(`${baseUrl}/api/mix/bus/4`)).json()) as { snapshot: MixBusSnapshot }
+    ).snapshot;
+    expect(afterBus4.sends['ch:1'].pan).toBe(bus4Ch1PanBefore);
+    expect(afterBus4.sends['ch:1'].mode).toBe(bus4Ch1ModeBefore);
+
+    // 6. Reset to Session Start restores pan & mode on Bus 3 back to baseline
+    const resetRes = await fetch(`${baseUrl}/api/mix/bus/3/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(resetRes.status).toBe(200);
+    const resetBody = (await resetRes.json()) as MixActionResponse;
+    expect(resetBody.ok).toBe(true);
+    expect(resetBody.snapshot!.sends['ch:1'].pan).toBe(startCh1Pan);
+    expect(resetBody.snapshot!.sends['ch:1'].mode).toBe(startCh1Mode);
 
     await ws.close();
   });

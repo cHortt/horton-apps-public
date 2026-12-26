@@ -40,6 +40,8 @@ export interface MixSourceInfo {
   tags?: string;
 }
 
+export type MixSendMode = 'PRE' | 'POST';
+
 export interface MixSendState {
   sourceId: string;
   kind: MixSourceKind;
@@ -48,6 +50,19 @@ export interface MixSendState {
   levelDb: number;
   /** Send ON state */
   on: boolean;
+  /** Stereo pan (-100 = L100, 0 = C, +100 = R100) */
+  pan: number;
+  /** Behringer WING native send mode ('PRE' = Tap Point, 'POST' = Post-Fader) */
+  mode: MixSendMode;
+}
+
+export interface MixCustomGroup {
+  id: string;
+  name: string;
+  /** Behringer WING scribble-strip color index (1..12) */
+  col: number;
+  /** Member sourceIds ("ch:1".."ch:40", "aux:1".."aux:8") */
+  sourceIds: string[];
 }
 
 export interface MixBusSnapshot {
@@ -77,9 +92,9 @@ export interface MixChangeSummary {
   col: number;
   /** Canonical WING dot path, e.g. "ch.11.send.3.lvl" */
   path: string;
-  param: 'lvl' | 'on';
-  before: number | boolean;
-  after: number | boolean;
+  param: 'lvl' | 'on' | 'pan' | 'mode';
+  before: number | boolean | MixSendMode;
+  after: number | boolean | MixSendMode;
 }
 
 export interface MixHistoryEntry {
@@ -112,6 +127,8 @@ export type MixIntentAction =
       index: number;
       levelDb?: number;
       on?: boolean;
+      pan?: number;
+      mode?: MixSendMode;
     }
   | {
       type: 'undo';

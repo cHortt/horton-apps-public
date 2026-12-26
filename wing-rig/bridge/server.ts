@@ -1130,6 +1130,9 @@ export class WingBridgeServer {
           index: msg.index,
           levelDb: msg.levelDb,
           on: msg.on,
+          pan: msg.pan,
+          mode: msg.mode,
+          path: msg.path,
           commit: msg.commit,
           dragStartLevelDb: msg.dragStartLevelDb,
           origin: msg.origin,
@@ -1720,11 +1723,15 @@ export class WingBridgeServer {
     }
 
     if (subAction === 'send') {
+      const hasPan = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'pan'));
+      const hasMode = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'mode'));
       const result = await this.musicianService.setSend(busIndex, {
         kind: body?.kind as MixSourceKind,
         index: typeof body?.index === 'number' ? body.index : -1,
         levelDb: typeof body?.levelDb === 'number' ? body.levelDb : undefined,
         on: typeof body?.on === 'boolean' ? body.on : undefined,
+        pan: hasPan ? body?.pan : undefined,
+        mode: hasMode ? body?.mode : undefined,
         commit: typeof body?.commit === 'boolean' ? body.commit : undefined,
         dragStartLevelDb:
           typeof body?.dragStartLevelDb === 'number' ? body.dragStartLevelDb : undefined,
@@ -2028,8 +2035,8 @@ export function buildSimulatedFohSnapJson(): string {
     preins: { on: false },
     postins: { on: false },
     send: {
-      '1': { on: true, lvl: -10, mode: 'POST' },
-      '2': { on: false, lvl: -20, mode: 'POST' },
+      '1': { on: true, lvl: -10, pan: 0, mode: 'POST' },
+      '2': { on: false, lvl: -20, pan: 0, mode: 'POST' },
     },
   };
   return JSON.stringify({
