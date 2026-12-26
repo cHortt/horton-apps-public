@@ -559,7 +559,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(html).toMatch(/<meta\s+name="apple-mobile-web-app-capable"\s+content="yes"\s*\/?>/);
     expect(html).toMatch(/<meta\s+name="mobile-web-app-capable"\s+content="yes"\s*\/?>/);
     expect(html).toMatch(
-      /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent"\s*\/?>/,
+      /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black"\s*\/?>/,
     );
     expect(html).toMatch(/<meta\s+name="theme-color"\s+content="#000000"\s*\/?>/);
     expect(html).toMatch(/<link\s+rel="manifest"\s+href="\.\/mix\.webmanifest"\s*\/?>/);
@@ -610,6 +610,8 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     );
     const mixerHeaderMatch = mixerHtml.match(/<header\b[^>]*>/);
     expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-top');
+    expect(mixerHeaderMatch?.[0]).toContain('pt-[calc(0.5rem+env(safe-area-inset-top))]');
+    expect(mixerHeaderMatch?.[0]).toContain('pb-2');
     expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-left');
     expect(mixerHeaderMatch?.[0]).toContain('safe-area-inset-right');
     expect(mixerHtml).toContain('safe-area-inset-bottom');

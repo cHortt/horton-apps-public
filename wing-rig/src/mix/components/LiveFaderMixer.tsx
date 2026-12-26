@@ -602,7 +602,7 @@ export function LiveFaderMixerView({
   return (
     <div className="flex h-[100dvh] w-full flex-col bg-black text-white overflow-hidden">
       {/* Slim top bar */}
-      <header className="flex min-h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#050507]/95 pt-[env(safe-area-inset-top)] pl-[calc(0.625rem+env(safe-area-inset-left))] pr-[calc(0.625rem+env(safe-area-inset-right))] sm:pl-[calc(1rem+env(safe-area-inset-left))] sm:pr-[calc(1rem+env(safe-area-inset-right))] backdrop-blur-md">
+      <header className="flex min-h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#050507]/95 pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2 pl-[calc(0.625rem+env(safe-area-inset-left))] pr-[calc(0.625rem+env(safe-area-inset-right))] sm:pl-[calc(1rem+env(safe-area-inset-left))] sm:pr-[calc(1rem+env(safe-area-inset-right))] backdrop-blur-md">
         {/* Left: Chat return pill */}
         <button
           type="button"
