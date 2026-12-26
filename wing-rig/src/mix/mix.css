@@ -33,14 +33,78 @@
   font-family: var(--font-display);
 }
 
-/* Responsive WING-Q-style fader rail (horizontal swipe locked; scrubbed via bottom minimap):
+/* Responsive WING-Q-style fader rail (native horizontal swipe, synced with the bottom minimap):
    - Portrait phone (~375-430px): 4 to 5 vertical strips visible
-   - Landscape phone / tablet / desktop: naturally expands to 8+ strips visible */
-.mix-fader-rail-locked {
-  overflow-x: hidden;
+   - Landscape phone / tablet / desktop: naturally expands to 8+ strips visible
+   Native scrollbar is hidden so only the sleek bottom minimap shows. */
+.mix-fader-rail {
+  overflow-x: auto;
   overflow-y: hidden;
-  touch-action: none;
-  overscroll-behavior-x: none;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.mix-fader-rail::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/*
+ * iOS 26+ draws a progressive scroll-edge blur over the top of an installed Home Screen web app
+ * (about 40pt past the status bar), at rest. No status-bar meta tag turns it off.
+ * WebKit leaves that blur out when the box under the top edge is position:fixed or sticky,
+ * nearly full width, and has a background. This strip stands in for that box: it sits on the
+ * top edge, ignores taps, and its background is clipped to text it does not contain, so it
+ * paints nothing. Shown only in an installed iOS web app.
+ */
+.mix-ios-edge-strip {
+  display: none;
+}
+
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone), (display-mode: fullscreen) {
+    .mix-ios-edge-strip {
+      display: block;
+      position: fixed;
+      inset: 0 0 auto;
+      z-index: 40;
+      height: max(env(safe-area-inset-top, 0px), 11px);
+      background: #000000;
+      -webkit-background-clip: text;
+      background-clip: text;
+      pointer-events: none;
+    }
+  }
+}
+
+/* Short / landscape viewports: keep every strip, including its ON/OFF pill, above the minimap. */
+@media (max-height: 500px) {
+  .mix-top-bar {
+    padding-top: calc(0.25rem + env(safe-area-inset-top)) !important;
+    padding-bottom: 0.25rem !important;
+  }
+
+  .mix-fader-rail {
+    padding-top: 0.25rem !important;
+    padding-bottom: 0.25rem !important;
+  }
+
+  .mix-fader-strip {
+    min-height: 0;
+  }
+
+  .mix-fader-track-section {
+    min-height: 48px;
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+  }
+
+  .mix-minimap-dock {
+    padding-top: 0.25rem !important;
+  }
 }
 
 .mix-fader-strip {

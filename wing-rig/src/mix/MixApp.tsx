@@ -194,6 +194,8 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
 
   return (
     <div className="min-h-[100dvh] bg-black text-white">
+      {/* iOS 26+ installed-app top-edge blur suppressor (paints nothing; see mix.css) */}
+      <div className="mix-ios-edge-strip" aria-hidden="true" data-testid="mix-ios-edge-strip" />
       {view === 'mixer' ? (
         <LiveFaderMixer
           bus={session.activeBus}

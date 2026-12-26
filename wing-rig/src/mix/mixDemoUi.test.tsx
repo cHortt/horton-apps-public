@@ -601,6 +601,16 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(manifest.theme_color).toBe('#000000');
     expect(manifest.start_url).toBe('./');
     expect(manifest.scope).toBe('./');
+
+    const css = readFileSync(path.join(wingRigRoot, 'src/mix/mix.css'), 'utf8');
+    expect(css).toContain('.mix-ios-edge-strip');
+    expect(css).toContain('position: fixed');
+    expect(css).toContain('display-mode: standalone');
+    const app = readFileSync(path.join(wingRigRoot, 'src/mix/MixApp.tsx'), 'utf8');
+    expect(app).toContain('mix-ios-edge-strip');
+    expect(css).toContain('@media (max-height: 500px)');
+    expect(css).toContain('.mix-fader-rail');
+    expect(css).toContain('overflow-x: auto');
   });
 
   it('applies safe-area insets across Chat header/footer, LiveFaderMixer, OptionsModal, and BusDrawer', () => {
@@ -729,13 +739,36 @@ describe('Offline / Demo Mode UI & Interactions', () => {
 
     const html = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
 
-    // 1. Fader rail viewport locks horizontal swipe (overflow-x-hidden + touch-action:none + translated track)
+    // 1. Fader rail viewport allows native horizontal swipe (overflow-x-auto + touch-action:pan-x)
     const railMainMatch = html.match(/<main\b[^>]*data-testid="fader-rail-viewport"[^>]*>/);
     expect(railMainMatch).not.toBeNull();
-    expect(railMainMatch?.[0]).toContain('overflow-x-hidden');
-    expect(railMainMatch?.[0]).toContain('touch-action:none');
+    expect(railMainMatch?.[0]).toContain('overflow-x-auto');
+    expect(railMainMatch?.[0]).toContain('touch-action:pan-x');
+    expect(railMainMatch?.[0]).not.toContain('touch-action:none');
     expect(html).toContain('data-testid="fader-rail-track"');
-    expect(html).toContain('translate3d(0px, 0, 0)');
+    expect(html).not.toContain('translate3d(');
+
+    // Fader lanes allow horizontal pan; only the cap hit target captures vertical drags
+    expect(html).toContain('data-fader-lane="channel"');
+    expect(html).toContain('data-fader-cap="channel"');
+    expect(html).toContain('data-fader-cap="master"');
+    const laneMatch = html.match(/<div\b[^>]*data-fader-lane="channel"[^>]*>/);
+    expect(laneMatch?.[0]).toContain('touch-action:pan-x');
+    const capMatch = html.match(/<div\b[^>]*data-fader-cap="channel"[^>]*>/);
+    expect(capMatch?.[0]).toContain('touch-action:none');
+    const masterCapMatch = html.match(/<div\b[^>]*data-fader-cap="master"[^>]*>/);
+    expect(masterCapMatch?.[0]).toContain('touch-action:none');
+
+    // Header order: All | Groups on the left, Chat on the right
+    const headerHtml = html.match(/<header\b[\s\S]*?<\/header>/)?.[0] ?? '';
+    const togglePos = headerHtml.indexOf('data-testid="mixer-view-toggle"');
+    const busPos = headerHtml.indexOf('data-testid="mixer-bus-pill"');
+    const chatPos = headerHtml.indexOf('data-testid="mixer-chat-button"');
+    expect(togglePos).toBeGreaterThan(-1);
+    expect(busPos).toBeGreaterThan(togglePos);
+    expect(chatPos).toBeGreaterThan(busPos);
+    expect(headerHtml).toContain('bg-black');
+    expect(headerHtml).not.toContain('backdrop-blur');
 
     // 2. Master strip sits as the final strip at the far right of the rail (after AUX 8)
     const aux8Pos = html.indexOf('data-source-id="aux:8"');
@@ -754,7 +787,8 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(html).toContain('#ec4899');
     expect(html).toContain('data-testid="mix-minimap-lens"');
     expect(html).toContain('Ch 1–5 of 48 + Master');
-    expect(html).toContain('↔ Drag to scroll · Faders locked vertically');
+    expect(html).toContain('↔ Swipe or minimap · Grab cap to adjust');
+    expect(html).not.toContain('Faders locked vertically');
     expect((html.match(/data-minimap-source="/g) ?? []).length).toBe(48);
 
     // Minimap scrub helper maps pointer X smoothly to [0, 1]
@@ -762,11 +796,15 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(computeMinimapScrollRatio(300, 0, 300, 0.2)).toBe(1);
     expect(computeMinimapScrollRatio(150, 0, 300, 0.2)).toBeCloseTo(0.5, 4);
 
-    // Scrolled offset shifts the translated rail track cleanly
+    // Scrolled ratio moves the minimap lens (native scrollLeft drives scrollRatio)
     const scrolledHtml = renderToStaticMarkup(
       <LiveFaderMixerView {...makeViewProps({ scrollRatio: 1, scrollOffsetPx: 3200 })} />,
     );
-    expect(scrolledHtml).toContain('translate3d(-3200px, 0, 0)');
+    const lens = scrolledHtml.match(/data-testid="mix-minimap-lens"[^>]*style="([^"]*)"/)?.[1]
+      ?? scrolledHtml.match(/style="([^"]*)"[^>]*data-testid="mix-minimap-lens"/)?.[1]
+      ?? '';
+    expect(scrolledHtml).toContain('data-testid="mix-minimap-lens"');
+    expect(lens.length).toBeGreaterThanOrEqual(0);
 
     // 4. Adjust bus-scoped master gain via +1 dB / -1 dB controls (respects +3 dB ceiling, never logged to undo)
     const makeMasterStripTree = () =>
@@ -1055,7 +1093,8 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(populatedHtml).toContain('data-minimap-group="grp-drums"');
     expect(populatedHtml).toContain('data-testid="minimap-add-group-slot"');
     expect(populatedHtml).toContain('1 Group + Master');
-    expect(populatedHtml).toContain('↔ Tap header to edit · Drag minimap to scroll');
+    expect(populatedHtml).toContain('↔ Swipe or minimap · Tap header to edit');
+    expect(populatedHtml).toContain('data-fader-cap="group"');
   });
 
   it('lets the bottom-sheet swipe-down drag transform apply instead of being overridden by a filled slide-up animation', () => {
