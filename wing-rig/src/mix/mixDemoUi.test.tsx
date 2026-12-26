@@ -21,17 +21,25 @@ import {
 import { MIX_EAR_SAFETY_MAX_DB, MIX_INFINITY_DB } from './sandbox';
 import { getWingStageColor } from './wingColors';
 import { BusDrawer } from './components/BusDrawer';
+import {
+  ChannelConfigPopover,
+  computePopoverPosition,
+} from './components/ChannelConfigPopover';
+import { GroupEditorSheet } from './components/GroupEditorSheet';
 import { OptionsModal } from './components/OptionsModal';
 import { QuickActionsPopup } from './components/QuickActionsPopup';
+import { computeMinimapScrollRatio } from './components/MixMinimapDock';
 import {
+  ChannelStripConfigTrigger,
   LiveFaderMixer,
   LiveFaderMixerView,
   MasterFaderStripView,
   computeNudgedMasterDb,
   faderPositionToSendDb,
   sendDbToFaderPosition,
+  type LiveFaderMixerViewProps,
 } from './components/LiveFaderMixer';
-import type { MixChatMessage, MixHistoryEntry } from './types';
+import type { MixChatMessage, MixCustomGroup, MixHistoryEntry } from './types';
 
 function findReactElement(
   node: ReactNode,
@@ -77,6 +85,7 @@ function makeMockSession(
     prefs: { ...DEFAULT_MIX_PREFERENCES, selectedBusIndex: busIndex },
     inferredMeSourceIds: ['ch:15'],
     effectiveMeSourceIds: ['ch:15'],
+    customGroups: [],
     busy: false,
     selectBus: () => {},
     submitChat: async () => {},
@@ -85,6 +94,14 @@ function makeMockSession(
     dragFader: () => {},
     commitFader: async () => {},
     toggleSendOn: async () => {},
+    dragSendPan: () => {},
+    commitSendPan: async () => {},
+    setSendMode: async () => {},
+    dragMultipleFaders: () => {},
+    commitMultipleFaders: async () => {},
+    setMultipleSendOn: async () => {},
+    saveCustomGroup: () => {},
+    deleteCustomGroup: () => {},
     dragMaster: () => {},
     commitMaster: async () => {},
     undoEntry: async () => {},
@@ -191,7 +208,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(qaHtml).not.toContain('Mute Click');
     expect(qaHtml).not.toContain('Undo');
 
-    // 3. LiveFaderMixer renders 48 strips with Master fader hidden by default (toggleable via header Master dB button), and NO History button
+    // 3. LiveFaderMixer renders single-row top bar (Chat | Bus pill | All | Groups), 48 strips + Master at end of rail, and bottom minimap dock
     const fullMixerHtml = renderToStaticMarkup(
       <LiveFaderMixer
         bus={bus}
@@ -202,6 +219,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
         effectiveMeSourceIds={['ch:15']}
         hideUnusedChannels={false}
         onReturnToChat={() => {}}
+        onOpenBusPicker={() => {}}
         onDragFader={() => {}}
         onCommitFader={async () => {}}
         onToggleSendOn={async () => {}}
@@ -212,14 +230,26 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(fullMixerHtml).toContain('CH 40');
     expect(fullMixerHtml).toContain('AUX 8');
     expect(fullMixerHtml).toContain('Keys L/R');
-    expect(fullMixerHtml).toContain('data-testid="master-toggle-button"');
-    expect(fullMixerHtml).toContain('aria-expanded="false"');
-    expect(fullMixerHtml).toContain('aria-pressed="false"');
-    expect(fullMixerHtml).toContain('0.0 dB');
-    expect(fullMixerHtml).not.toContain('aria-label="Bus 3 Master fader"');
-    expect(fullMixerHtml).not.toContain('aria-label="Bus 3 Master level"');
-    expect(fullMixerHtml).not.toContain('aria-label="Decrease master level"');
-    expect(fullMixerHtml).not.toContain('aria-label="Increase master level"');
+    expect(fullMixerHtml).toContain('data-testid="mixer-top-bar"');
+    expect(fullMixerHtml).toContain('grid-template-columns:1fr auto 1fr');
+    expect(fullMixerHtml).toContain('data-testid="view-toggle-all"');
+    expect(fullMixerHtml).toContain('data-testid="view-toggle-groups"');
+    // No Me or Master buttons in the mixer top bar
+    const headerOnly = fullMixerHtml.match(/<header\b[\s\S]*?<\/header>/)?.[0] ?? '';
+    expect(headerOnly).toContain('Chat');
+    expect(headerOnly).toContain('Keys');
+    expect(headerOnly).toContain('All');
+    expect(headerOnly).toContain('Groups');
+    expect(headerOnly).not.toContain('data-testid="master-toggle-button"');
+    expect(headerOnly).not.toContain('>Me<');
+    expect(headerOnly).not.toContain('Master');
+    // Master fader sits at the far right end of the strip rail
+    expect(fullMixerHtml).toContain('data-testid="master-fader-strip"');
+    expect(fullMixerHtml).toContain('aria-label="Bus 3 Master fader"');
+    expect(fullMixerHtml).toContain('aria-label="Bus 3 Master level"');
+    expect(fullMixerHtml).toContain('aria-label="Decrease master level"');
+    expect(fullMixerHtml).toContain('aria-label="Increase master level"');
+    expect(fullMixerHtml).toContain('data-testid="mix-minimap-dock"');
     expect(fullMixerHtml).not.toContain('Open Session History');
     expect(fullMixerHtml).not.toContain('lucide-history');
 
@@ -233,6 +263,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
         effectiveMeSourceIds={['ch:15']}
         hideUnusedChannels
         onReturnToChat={() => {}}
+        onOpenBusPicker={() => {}}
         onDragFader={() => {}}
         onCommitFader={async () => {}}
         onToggleSendOn={async () => {}}
@@ -243,8 +274,7 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(filteredMixerHtml).not.toContain('CH 40');
     expect(filteredMixerHtml).not.toContain('AUX 8');
     expect(filteredMixerHtml).toContain('Keys L/R');
-    expect(filteredMixerHtml).toContain('data-testid="master-toggle-button"');
-    expect(filteredMixerHtml).not.toContain('aria-label="Bus 3 Master level"');
+    expect(filteredMixerHtml).toContain('data-testid="master-fader-strip"');
 
     // 4. OptionsModal renders all existing Option items
     const optsHtml = renderToStaticMarkup(
@@ -645,11 +675,10 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(optsHtml).toContain('safe-area-inset-right');
   });
 
-  it('toggles LiveFaderMixer Master fader open/closed from top-right Master dB button, adjusts bus-scoped gain with +3 dB ceiling and no undo log, and keeps safe-area insets', () => {
+  it('renders Master fader at end of strip rail with +3 dB ceiling, bottom minimap (48 sources + normal-width Master + ME dot), and locked horizontal fader area', () => {
     const engine = new DemoMixEngine();
     const bus = engine.catalog.buses[2]; // Bus 3 Keys
     const meSet = new Set(['ch:15']);
-    let masterOpen = false;
 
     const onDragMaster = (levelDb: number) => {
       engine.setMaster(3, { levelDb });
@@ -658,72 +687,88 @@ describe('Offline / Demo Mode UI & Interactions', () => {
       engine.setMaster(3, { levelDb });
     };
 
-    const makeViewProps = () => ({
+    const makeViewProps = (overrides?: Partial<LiveFaderMixerViewProps>): LiveFaderMixerViewProps => ({
       bus,
       sources: engine.catalog.sources,
       visibleSources: engine.catalog.sources,
+      groups: [],
       snapshot: engine.getBusSnapshot(3),
       metersBySourceId: {},
-      connectionStatus: 'demo' as const,
+      connectionStatus: 'demo',
       effectiveMeSourceIds: ['ch:15'],
       meSet,
       hideUnusedChannels: false,
-      masterOpen,
-      onReturnToChat: () => {},
-      onToggleMaster: () => {
-        masterOpen = !masterOpen;
-      },
-      onScrollToMe: () => {},
-      setStripElement: () => {},
+      activeView: 'all',
+      scrollRatio: 0,
+      scrollOffsetPx: 0,
+      visibleFraction: 0.12,
+      visibleRange: { start: 1, end: 5, totalSources: 48 },
+      activeConfigSourceId: null,
+      activeConfigAnchor: null,
+      groupEditorOpen: false,
+      editingGroup: null,
+      railViewportRef: { current: null },
+      railTrackRef: { current: null },
       masterSliderRef: { current: null },
+      onReturnToChat: () => {},
+      onOpenBusPicker: () => {},
+      onSelectView: () => {},
+      onScrubMinimap: () => {},
+      onOpenChannelConfig: () => {},
+      onCloseChannelConfig: () => {},
+      onOpenCreateGroup: () => {},
+      onOpenEditGroup: () => {},
+      onCloseGroupEditor: () => {},
       onDragFader: () => {},
       onCommitFader: async () => {},
       onToggleSendOn: async () => {},
       onDragMaster,
       onCommitMaster,
+      ...overrides,
     });
 
-    // 1. Starts hidden by default so channel faders get full width
-    const closedTree = LiveFaderMixerView(makeViewProps());
-    const closedHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
-    const toggleBtnClosed = findReactElement(
-      closedTree,
-      (el) => el.props['data-testid'] === 'master-toggle-button',
+    const html = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
+
+    // 1. Fader rail viewport locks horizontal swipe (overflow-x-hidden + touch-action:none + translated track)
+    const railMainMatch = html.match(/<main\b[^>]*data-testid="fader-rail-viewport"[^>]*>/);
+    expect(railMainMatch).not.toBeNull();
+    expect(railMainMatch?.[0]).toContain('overflow-x-hidden');
+    expect(railMainMatch?.[0]).toContain('touch-action:none');
+    expect(html).toContain('data-testid="fader-rail-track"');
+    expect(html).toContain('translate3d(0px, 0, 0)');
+
+    // 2. Master strip sits as the final strip at the far right of the rail (after AUX 8)
+    const aux8Pos = html.indexOf('data-source-id="aux:8"');
+    const masterStripPos = html.indexOf('data-testid="master-fader-strip"');
+    expect(aux8Pos).toBeGreaterThan(-1);
+    expect(masterStripPos).toBeGreaterThan(aux8Pos);
+
+    // 3. Bottom minimap dock renders 48 source bars + aux & master dividers + normal-width silver-white Master bar + ME dot
+    expect(html).toContain('data-testid="mix-minimap-dock"');
+    expect(html).toContain('data-testid="minimap-bars-all"');
+    expect(html).toContain('data-testid="minimap-divider-aux"');
+    expect(html).toContain('data-testid="minimap-divider-master"');
+    expect(html).toContain('data-testid="minimap-master-bar"');
+    expect(html).toContain('#e4e4e7');
+    expect(html).toContain('data-testid="minimap-me-dot"');
+    expect(html).toContain('#ec4899');
+    expect(html).toContain('data-testid="mix-minimap-lens"');
+    expect(html).toContain('Ch 1–5 of 48 + Master');
+    expect(html).toContain('↔ Drag to scroll · Faders locked vertically');
+    expect((html.match(/data-minimap-source="/g) ?? []).length).toBe(48);
+
+    // Minimap scrub helper maps pointer X smoothly to [0, 1]
+    expect(computeMinimapScrollRatio(0, 0, 300, 0.2)).toBe(0);
+    expect(computeMinimapScrollRatio(300, 0, 300, 0.2)).toBe(1);
+    expect(computeMinimapScrollRatio(150, 0, 300, 0.2)).toBeCloseTo(0.5, 4);
+
+    // Scrolled offset shifts the translated rail track cleanly
+    const scrolledHtml = renderToStaticMarkup(
+      <LiveFaderMixerView {...makeViewProps({ scrollRatio: 1, scrollOffsetPx: 3200 })} />,
     );
-    expect(toggleBtnClosed).not.toBeNull();
-    expect(toggleBtnClosed?.props['aria-expanded']).toBe(false);
-    expect(toggleBtnClosed?.props['aria-pressed']).toBe(false);
-    expect(closedHtml).not.toContain('aria-label="Bus 3 Master fader"');
-    expect(closedHtml).not.toContain('aria-label="Bus 3 Master level"');
-    // Full-width fader bank respects left, right, and bottom insets while Master is hidden
-    const closedMainMatch = closedHtml.match(/<main\b[^>]*>/);
-    expect(closedMainMatch?.[0]).toContain('safe-area-inset-left');
-    expect(closedMainMatch?.[0]).toContain('safe-area-inset-right');
-    expect(closedMainMatch?.[0]).toContain('safe-area-inset-bottom');
+    expect(scrolledHtml).toContain('translate3d(-3200px, 0, 0)');
 
-    // 2. Tap top-right Master dB button -> Master fader toggles open
-    (toggleBtnClosed!.props.onClick as () => void)();
-    expect(masterOpen).toBe(true);
-
-    const openTree = LiveFaderMixerView(makeViewProps());
-    const openHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
-    const toggleBtnOpen = findReactElement(
-      openTree,
-      (el) => el.props['data-testid'] === 'master-toggle-button',
-    );
-    expect(toggleBtnOpen?.props['aria-expanded']).toBe(true);
-    expect(toggleBtnOpen?.props['aria-pressed']).toBe(true);
-    expect(openHtml).toContain('aria-label="Bus 3 Master fader"');
-    expect(openHtml).toContain('aria-label="Bus 3 Master level"');
-    expect(openHtml).toContain('aria-label="Decrease master level"');
-    expect(openHtml).toContain('aria-label="Increase master level"');
-    expect(openHtml).toContain('MASTER');
-    // When shown, Master fader dock respects bottom and right safe-area insets (while header/main keep top & left)
-    const masterAsideMatch = openHtml.match(/<aside\b[^>]*>/);
-    expect(masterAsideMatch?.[0]).toContain('safe-area-inset-bottom');
-    expect(masterAsideMatch?.[0]).toContain('safe-area-inset-right');
-
-    // 3. Adjust bus-scoped master gain via +1 dB / -1 dB controls (respects +3 dB ceiling, never logged to undo)
+    // 4. Adjust bus-scoped master gain via +1 dB / -1 dB controls (respects +3 dB ceiling, never logged to undo)
     const makeMasterStripTree = () =>
       MasterFaderStripView({
         bus,
@@ -755,7 +800,6 @@ describe('Offline / Demo Mode UI & Interactions', () => {
       expect(engine.getBusSnapshot(3).masterDb).toBe(expectedDb);
     }
 
-    // At +3 dB ear-safety ceiling, +1 dB button is disabled and helper clamps at +3 dB
     const incBtnAtMax = findReactElement(
       makeMasterStripTree(),
       (el) => el.props['aria-label'] === 'Increase master level',
@@ -763,7 +807,6 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     expect(incBtnAtMax?.props.disabled).toBe(true);
     expect(computeNudgedMasterDb(3, 1)).toBe(MIX_EAR_SAFETY_MAX_DB);
 
-    // Decrease master level by -1 dB
     const decBtn = findReactElement(
       makeMasterStripTree(),
       (el) => el.props['aria-label'] === 'Decrease master level',
@@ -775,17 +818,244 @@ describe('Offline / Demo Mode UI & Interactions', () => {
     // Strictly bus-scoped (Bus 1 untouched) and never logged to undo history
     expect(engine.getBusSnapshot(1).masterDb).toBe(0);
     expect(engine.getBusHistory(3)).toHaveLength(0);
+  });
 
-    // 4. Tap top-right Master dB button again -> Master fader toggles closed and header reflects updated dB
-    (toggleBtnOpen!.props.onClick as () => void)();
-    expect(masterOpen).toBe(false);
+  it('opens ChannelConfigPopover on tapping Pan/TAP-POST without toggling mode directly, renders plain C label with no Center button, and updates pan & mode cleanly', async () => {
+    const engine = new DemoMixEngine();
+    const bus = engine.catalog.buses[2]; // Bus 3 Keys
+    const eg1 = engine.catalog.sources.find((s) => s.id === 'ch:11')!;
+    const openedCalls: string[] = [];
+    const modeCalls: Array<{ id: string; mode: string }> = [];
 
-    const closedAgainHtml = renderToStaticMarkup(<LiveFaderMixerView {...makeViewProps()} />);
-    expect(closedAgainHtml).toContain('aria-expanded="false"');
-    expect(closedAgainHtml).toContain('aria-pressed="false"');
-    expect(closedAgainHtml).toContain('+2.0 dB');
-    expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master fader"');
-    expect(closedAgainHtml).not.toContain('aria-label="Bus 3 Master level"');
+    // 1. Tapping channel pan/mode region ALWAYS calls onOpenChannelConfig and NEVER toggles mode directly
+    const triggerEl = ChannelStripConfigTrigger({
+      source: eg1,
+      send: engine.getBusSnapshot(3).sends['ch:11'],
+      isConfigOpen: false,
+      onOpenConfig: (sourceId) => openedCalls.push(sourceId),
+    });
+    expect(triggerEl.props['data-testid']).toBe('channel-config-trigger-ch:11');
+    expect(triggerEl.props['aria-haspopup']).toBe('dialog');
+    (triggerEl.props.onClick as (e: { currentTarget: HTMLElement }) => void)({
+      currentTarget: {} as HTMLElement,
+    });
+    expect(openedCalls).toEqual(['ch:11']);
+    expect(modeCalls).toHaveLength(0);
+
+    // Strip shows sample pan (L35 for Electric Gtr 1) and TAP / POST pills
+    const stripHtml = renderToStaticMarkup(
+      <LiveFaderMixer
+        bus={bus}
+        sources={engine.catalog.sources}
+        snapshot={engine.getBusSnapshot(3)}
+        metersBySourceId={{}}
+        connectionStatus="demo"
+        effectiveMeSourceIds={['ch:15']}
+        hideUnusedChannels={false}
+        onReturnToChat={() => {}}
+        onDragFader={() => {}}
+        onCommitFader={async () => {}}
+        onToggleSendOn={async () => {}}
+        onDragMaster={() => {}}
+        onCommitMaster={async () => {}}
+      />,
+    );
+    expect(stripHtml).toContain('data-testid="strip-pan-label-ch:11"');
+    expect(stripHtml).toContain('L35');
+    expect(stripHtml).toContain('>TAP<');
+    expect(stripHtml).toContain('>POST<');
+
+    // 2. ChannelConfigPopover renders full-width STEREO PAN slider with NO Center button and NO "Snaps to Center"
+    const snap = engine.getBusSnapshot(3);
+    const popHtml = renderToStaticMarkup(
+      <ChannelConfigPopover
+        source={eg1}
+        send={snap.sends['ch:11']}
+        anchor={{ left: 100, top: 120, width: 84, bottom: 180 }}
+        onDragPan={() => {}}
+        onCommitPan={async () => {}}
+        onChangeMode={async () => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(popHtml).toContain('data-testid="channel-config-popover"');
+    expect(popHtml).toContain('STEREO PAN');
+    expect(popHtml).toContain('L100');
+    expect(popHtml).toContain('>C<');
+    expect(popHtml).toContain('R100');
+    expect(popHtml).toContain('data-testid="popover-pan-detent"');
+    expect(popHtml).not.toContain('Snaps to Center');
+    expect(popHtml).not.toContain('>Center<');
+    expect(popHtml).toContain('SEND MODE');
+    expect(popHtml).toContain('Tap Point');
+    expect(popHtml).toContain('Independent of Main Mix');
+    expect(popHtml).toContain('Post-Fader');
+    expect(popHtml).toContain('Follows Main Mix');
+
+    // Popover position clamps within portrait (393x852) and landscape (852x393) viewports
+    const portraitPos = computePopoverPosition({ left: 340, top: 100, width: 80, bottom: 160 }, 393, 852, 280, 228);
+    expect(portraitPos.left).toBeGreaterThanOrEqual(12);
+    expect(portraitPos.left + 280).toBeLessThanOrEqual(393 - 12);
+    const landscapePos = computePopoverPosition({ left: 120, top: 260, width: 80, bottom: 340 }, 852, 393, 280, 228);
+    expect(landscapePos.top).toBeGreaterThanOrEqual(12);
+    expect(landscapePos.top + 228).toBeLessThanOrEqual(393 - 12);
+
+    // 3. Switching Tap Point <-> Post-Fader & updating pan in DemoMixEngine works cleanly and rejects invalid inputs
+    const modePost = engine.setSend(3, { kind: 'ch', index: 11, mode: 'POST', origin: 'fader', commit: true });
+    expect(modePost.ok).toBe(true);
+    expect(modePost.snapshot!.sends['ch:11'].mode).toBe('POST');
+    expect(modePost.historyEntry).toBeUndefined();
+
+    const panCenter = engine.setSend(3, { kind: 'ch', index: 11, pan: 0, origin: 'fader', commit: true });
+    expect(panCenter.ok).toBe(true);
+    expect(panCenter.snapshot!.sends['ch:11'].pan).toBe(0);
+
+    const badPan = engine.setSend(3, { kind: 'ch', index: 11, pan: 140, origin: 'fader', commit: true });
+    expect(badPan.ok).toBe(false);
+    expect(badPan.code).toBe('INVALID_VALUE');
+
+    const badMode = engine.setSend(3, {
+      kind: 'ch',
+      index: 11,
+      mode: 'INVALID' as unknown as 'PRE',
+      origin: 'fader',
+      commit: true,
+    });
+    expect(badMode.ok).toBe(false);
+    expect(badMode.code).toBe('INVALID_VALUE');
+
+    // Session reset restores pan and mode back to start-of-session defaults
+    const resetRes = engine.resetToSessionStart(3);
+    expect(resetRes.ok).toBe(true);
+    expect(resetRes.snapshot!.sends['ch:11'].pan).toBe(-35);
+    expect(resetRes.snapshot!.sends['ch:11'].mode).toBe('PRE');
+  });
+
+  it('supports Custom Groups (WING-Q MCA) 0-group empty state, 2-column GroupEditorSheet, populated average/range strip, and Groups minimap', () => {
+    const engine = new DemoMixEngine();
+    const bus = engine.catalog.buses[2]; // Bus 3 Keys
+    // Set predictable member levels for Drums group (-11.0 to 0.0, avg -5.5)
+    engine.setSend(3, { kind: 'ch', index: 1, levelDb: -11.0, on: true, origin: 'fader' });
+    engine.setSend(3, { kind: 'ch', index: 2, levelDb: -7.0, on: true, origin: 'fader' });
+    engine.setSend(3, { kind: 'ch', index: 3, levelDb: -4.0, on: true, origin: 'fader' });
+    engine.setSend(3, { kind: 'ch', index: 6, levelDb: 0.0, on: true, origin: 'fader' });
+
+    const baseProps: LiveFaderMixerViewProps = {
+      bus,
+      sources: engine.catalog.sources,
+      visibleSources: engine.catalog.sources,
+      groups: [],
+      snapshot: engine.getBusSnapshot(3),
+      metersBySourceId: {},
+      connectionStatus: 'demo',
+      effectiveMeSourceIds: ['ch:15'],
+      meSet: new Set(['ch:15']),
+      hideUnusedChannels: false,
+      activeView: 'groups',
+      scrollRatio: 0,
+      scrollOffsetPx: 0,
+      visibleFraction: 1,
+      visibleRange: { start: 1, end: 5, totalSources: 48 },
+      activeConfigSourceId: null,
+      activeConfigAnchor: null,
+      groupEditorOpen: false,
+      editingGroup: null,
+      railViewportRef: { current: null },
+      railTrackRef: { current: null },
+      masterSliderRef: { current: null },
+      onReturnToChat: () => {},
+      onOpenBusPicker: () => {},
+      onSelectView: () => {},
+      onScrubMinimap: () => {},
+      onOpenChannelConfig: () => {},
+      onCloseChannelConfig: () => {},
+      onOpenCreateGroup: () => {},
+      onOpenEditGroup: () => {},
+      onCloseGroupEditor: () => {},
+      onDragFader: () => {},
+      onCommitFader: async () => {},
+      onToggleSendOn: async () => {},
+      onDragMaster: () => {},
+      onCommitMaster: async () => {},
+    };
+
+    // 1. 0-group empty state: centered dashed + Add Group card, no group count badge
+    const emptyHtml = renderToStaticMarkup(<LiveFaderMixerView {...baseProps} />);
+    expect(emptyHtml).toContain('data-testid="empty-add-group-card"');
+    expect(emptyHtml).toContain('Add Group');
+    expect(emptyHtml).toContain('Combine channels into one group fader');
+    expect(emptyHtml).not.toContain('data-testid="groups-count-badge"');
+
+    // 2. GroupEditorSheet (New Group vs Edit Group)
+    const newSheetHtml = renderToStaticMarkup(
+      <GroupEditorSheet
+        open
+        editingGroup={null}
+        sources={engine.catalog.sources}
+        onSave={() => {}}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(newSheetHtml).toContain('New Group');
+    expect(newSheetHtml).toContain('GROUP NAME');
+    expect(newSheetHtml).toContain('COLOR');
+    expect(newSheetHtml).toContain('grid-cols-6');
+    expect(newSheetHtml).toContain('CHANNELS · 0 SELECTED');
+    expect(newSheetHtml).toContain('40 Ch + 8 Aux');
+    expect(newSheetHtml).toContain('grid-cols-2');
+    expect(newSheetHtml).toContain('scrollbar-gutter:stable');
+    expect(newSheetHtml).toContain('pr-4');
+    expect(newSheetHtml).not.toContain('Delete Group'); // Only shown when editing
+    expect(newSheetHtml).toContain('disabled=""'); // Save disabled when empty
+
+    const drumsGroup: MixCustomGroup = {
+      id: 'grp-drums',
+      name: 'Drums',
+      col: 9,
+      sourceIds: ['ch:1', 'ch:2', 'ch:3', 'ch:6'],
+    };
+
+    const editSheetHtml = renderToStaticMarkup(
+      <GroupEditorSheet
+        open
+        editingGroup={drumsGroup}
+        sources={engine.catalog.sources}
+        onSave={() => {}}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(editSheetHtml).toContain('Edit Group');
+    expect(editSheetHtml).toContain('CHANNELS · 4 SELECTED');
+    expect(editSheetHtml).toContain('Delete Group');
+    expect(editSheetHtml).toContain('Save Group');
+
+    // 3. Populated Groups view: group strip with average cap, min–max range readout & fill, inline + Add Group, Master at end, Groups minimap
+    const populatedHtml = renderToStaticMarkup(
+      <LiveFaderMixerView {...baseProps} groups={[drumsGroup]} />,
+    );
+    expect(populatedHtml).toContain('data-testid="groups-count-badge"');
+    expect(populatedHtml).toContain('data-testid="group-strip-grp-drums"');
+    expect(populatedHtml).toContain('Drums');
+    expect(populatedHtml).toContain('4 ch');
+    expect(populatedHtml).toContain('-5.5');
+    expect(populatedHtml).toContain('-11.0 to 0.0');
+    expect(populatedHtml).toContain('data-testid="group-range-fill-grp-drums"');
+    expect(populatedHtml).toContain('data-testid="group-range-band-grp-drums"');
+    expect(populatedHtml).toContain('data-testid="group-avg-cap-grp-drums"');
+    expect(populatedHtml).toContain('data-testid="inline-add-group-strip"');
+    expect(populatedHtml).toContain('data-testid="master-fader-strip"');
+    // Master sits after the inline + Add Group strip
+    expect(populatedHtml.indexOf('data-testid="master-fader-strip"')).toBeGreaterThan(
+      populatedHtml.indexOf('data-testid="inline-add-group-strip"'),
+    );
+    // Groups minimap renders group bar + dashed + slot + silver-white Master bar + caption
+    expect(populatedHtml).toContain('data-testid="minimap-bars-groups"');
+    expect(populatedHtml).toContain('data-minimap-group="grp-drums"');
+    expect(populatedHtml).toContain('data-testid="minimap-add-group-slot"');
+    expect(populatedHtml).toContain('1 Group + Master');
+    expect(populatedHtml).toContain('↔ Tap header to edit · Drag minimap to scroll');
   });
 
   it('lets the bottom-sheet swipe-down drag transform apply instead of being overridden by a filled slide-up animation', () => {

@@ -9,7 +9,19 @@ import {
   readMixPreferences,
   writeMixPreferences,
 } from './preferences';
-import { clampMusicianFaderLevelDb, isValidBusIndex } from './sandbox';
+import {
+  deleteCustomGroupForBus,
+  readCustomGroupsByBus,
+  upsertCustomGroupForBus,
+  writeCustomGroupsByBus,
+  type CustomGroupsByBus,
+} from './customGroups';
+import {
+  clampMusicianFaderLevelDb,
+  clampMusicianPan,
+  isValidBusIndex,
+  isValidMixSendMode,
+} from './sandbox';
 import { formatMixDb } from './wingColors';
 import type {
   MixActionResponse,
@@ -18,10 +30,12 @@ import type {
   MixCatalog,
   MixChatMessage,
   MixConnectionStatus,
+  MixCustomGroup,
   MixHistoryEntry,
   MixOrigin,
   MixPreferences,
   MixQuickStepDb,
+  MixSendMode,
   MixSourceInfo,
 } from './types';
 
@@ -63,6 +77,7 @@ export interface MixSessionController {
   prefs: MixPreferences;
   inferredMeSourceIds: string[];
   effectiveMeSourceIds: string[];
+  customGroups: MixCustomGroup[];
   busy: boolean;
   selectBus: (busIndex: number) => void;
   submitChat: (text: string, origin?: MixOrigin) => Promise<void>;
@@ -71,6 +86,16 @@ export interface MixSessionController {
   dragFader: (source: MixSourceInfo, levelDb: number) => void;
   commitFader: (source: MixSourceInfo, levelDb: number, dragStartLevelDb: number) => Promise<void>;
   toggleSendOn: (source: MixSourceInfo) => Promise<void>;
+  dragSendPan: (source: MixSourceInfo, pan: number) => void;
+  commitSendPan: (source: MixSourceInfo, pan: number) => Promise<void>;
+  setSendMode: (source: MixSourceInfo, mode: MixSendMode) => Promise<void>;
+  dragMultipleFaders: (updates: Array<{ source: MixSourceInfo; levelDb: number }>) => void;
+  commitMultipleFaders: (
+    updates: Array<{ source: MixSourceInfo; levelDb: number; dragStartLevelDb: number }>,
+  ) => Promise<void>;
+  setMultipleSendOn: (sources: MixSourceInfo[], on: boolean) => Promise<void>;
+  saveCustomGroup: (group: MixCustomGroup) => void;
+  deleteCustomGroup: (groupId: string) => void;
   dragMaster: (levelDb: number) => void;
   commitMaster: (levelDb: number) => Promise<void>;
   undoEntry: (rollbackId: string) => Promise<void>;
@@ -346,10 +371,24 @@ export function useMixSession(): MixSessionController {
     return inferredMeSourceIds;
   }, [prefs.meMappingByBus, prefs.selectedBusIndex, inferredMeSourceIds]);
 
+  const [customGroupsByBus, setCustomGroupsByBus] = useState<CustomGroupsByBus>(() =>
+    readCustomGroupsByBus(),
+  );
+
+  const customGroups = useMemo(
+    () => customGroupsByBus[prefs.selectedBusIndex] ?? [],
+    [customGroupsByBus, prefs.selectedBusIndex],
+  );
+
   // Persist preferences under wing-rig:mix:prefs:v1
   useEffect(() => {
     writeMixPreferences(prefs);
   }, [prefs]);
+
+  // Persist custom groups per bus under wing-rig:mix:groups:v1
+  useEffect(() => {
+    writeCustomGroupsByBus(customGroupsByBus);
+  }, [customGroupsByBus]);
 
   const persistDemo = useCallback(() => {
     if (demoEngineRef.current) {
@@ -974,6 +1013,320 @@ export function useMixSession(): MixSessionController {
     [snapshot.sends, isDemoMode, persistDemo, sendWsAction],
   );
 
+  const dragSendPan = useCallback(
+    (source: MixSourceInfo, rawPan: number) => {
+      const busIndex = selectedBusRef.current;
+      const pan = clampMusicianPan(rawPan);
+
+      setSnapshot((prev) => {
+        const cur = prev.sends[source.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          sends: {
+            ...prev.sends,
+            [source.id]: { ...cur, pan },
+          },
+        };
+      });
+
+      const now = Date.now();
+      const key = `pan:${source.id}`;
+      const last = lastDragSendMsRef.current[key] ?? 0;
+      if (now - last < FADER_THROTTLE_MS) {
+        return;
+      }
+      lastDragSendMsRef.current[key] = now;
+
+      if (isDemoMode) {
+        demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          pan,
+          commit: false,
+          origin: 'fader',
+        });
+      } else {
+        sendWs({
+          type: 'mix_set_send',
+          busIndex,
+          kind: source.kind,
+          index: source.index,
+          pan,
+          commit: false,
+          origin: 'fader',
+        });
+      }
+    },
+    [isDemoMode, sendWs],
+  );
+
+  const commitSendPan = useCallback(
+    async (source: MixSourceInfo, rawPan: number) => {
+      const busIndex = selectedBusRef.current;
+      const pan = clampMusicianPan(rawPan);
+      lastDragSendMsRef.current[`pan:${source.id}`] = Date.now();
+
+      setSnapshot((prev) => {
+        const cur = prev.sends[source.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          sends: {
+            ...prev.sends,
+            [source.id]: { ...cur, pan },
+          },
+        };
+      });
+
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          pan,
+          commit: true,
+          origin: 'fader',
+        });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        persistDemo();
+        return;
+      }
+
+      const res = await sendWsAction((requestId) => ({
+        type: 'mix_set_send',
+        requestId,
+        busIndex,
+        kind: source.kind,
+        index: source.index,
+        pan,
+        commit: true,
+        origin: 'fader',
+      }));
+      if (res.snapshot && selectedBusRef.current === busIndex) {
+        setSnapshot(res.snapshot);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const setSendMode = useCallback(
+    async (source: MixSourceInfo, mode: MixSendMode) => {
+      if (!isValidMixSendMode(mode)) return;
+      const busIndex = selectedBusRef.current;
+
+      setSnapshot((prev) => {
+        const cur = prev.sends[source.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          sends: {
+            ...prev.sends,
+            [source.id]: { ...cur, mode },
+          },
+        };
+      });
+
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.setSend(busIndex, {
+          kind: source.kind,
+          index: source.index,
+          mode,
+          commit: true,
+          origin: 'fader',
+        });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        persistDemo();
+        return;
+      }
+
+      const res = await sendWsAction((requestId) => ({
+        type: 'mix_set_send',
+        requestId,
+        busIndex,
+        kind: source.kind,
+        index: source.index,
+        mode,
+        commit: true,
+        origin: 'fader',
+      }));
+      if (res.snapshot && selectedBusRef.current === busIndex) {
+        setSnapshot(res.snapshot);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const dragMultipleFaders = useCallback(
+    (updates: Array<{ source: MixSourceInfo; levelDb: number }>) => {
+      if (updates.length === 0) return;
+      const busIndex = selectedBusRef.current;
+
+      setSnapshot((prev) => {
+        const nextSends = { ...prev.sends };
+        for (const u of updates) {
+          const cur = nextSends[u.source.id];
+          if (!cur) continue;
+          nextSends[u.source.id] = { ...cur, levelDb: clampMusicianFaderLevelDb(u.levelDb) };
+        }
+        return { ...prev, sends: nextSends };
+      });
+
+      const now = Date.now();
+      const last = lastDragSendMsRef.current['group-drag'] ?? 0;
+      if (now - last < FADER_THROTTLE_MS) {
+        return;
+      }
+      lastDragSendMsRef.current['group-drag'] = now;
+
+      for (const u of updates) {
+        const levelDb = clampMusicianFaderLevelDb(u.levelDb);
+        if (isDemoMode) {
+          demoEngineRef.current!.setSend(busIndex, {
+            kind: u.source.kind,
+            index: u.source.index,
+            levelDb,
+            commit: false,
+            origin: 'fader',
+          });
+        } else {
+          sendWs({
+            type: 'mix_set_send',
+            busIndex,
+            kind: u.source.kind,
+            index: u.source.index,
+            levelDb,
+            commit: false,
+            origin: 'fader',
+          });
+        }
+      }
+    },
+    [isDemoMode, sendWs],
+  );
+
+  const commitMultipleFaders = useCallback(
+    async (
+      updates: Array<{ source: MixSourceInfo; levelDb: number; dragStartLevelDb: number }>,
+    ) => {
+      if (updates.length === 0) return;
+      const busIndex = selectedBusRef.current;
+      lastDragSendMsRef.current['group-drag'] = Date.now();
+
+      setSnapshot((prev) => {
+        const nextSends = { ...prev.sends };
+        for (const u of updates) {
+          const cur = nextSends[u.source.id];
+          if (!cur) continue;
+          nextSends[u.source.id] = { ...cur, levelDb: clampMusicianFaderLevelDb(u.levelDb) };
+        }
+        return { ...prev, sends: nextSends };
+      });
+
+      if (isDemoMode) {
+        let lastSnap: MixBusSnapshot | undefined;
+        for (const u of updates) {
+          const res = demoEngineRef.current!.setSend(busIndex, {
+            kind: u.source.kind,
+            index: u.source.index,
+            levelDb: clampMusicianFaderLevelDb(u.levelDb),
+            dragStartLevelDb: u.dragStartLevelDb,
+            commit: true,
+            origin: 'fader',
+          });
+          if (res.snapshot) lastSnap = res.snapshot;
+        }
+        if (lastSnap) setSnapshot(lastSnap);
+        persistDemo();
+        return;
+      }
+
+      const results = await Promise.all(
+        updates.map((u) =>
+          sendWsAction((requestId) => ({
+            type: 'mix_set_send',
+            requestId,
+            busIndex,
+            kind: u.source.kind,
+            index: u.source.index,
+            levelDb: clampMusicianFaderLevelDb(u.levelDb),
+            dragStartLevelDb: u.dragStartLevelDb,
+            commit: true,
+            origin: 'fader',
+          })),
+        ),
+      );
+      const lastSnap = results[results.length - 1]?.snapshot;
+      if (lastSnap && selectedBusRef.current === busIndex) {
+        setSnapshot(lastSnap);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const setMultipleSendOn = useCallback(
+    async (sources: MixSourceInfo[], on: boolean) => {
+      if (sources.length === 0) return;
+      const busIndex = selectedBusRef.current;
+
+      setSnapshot((prev) => {
+        const nextSends = { ...prev.sends };
+        for (const s of sources) {
+          const cur = nextSends[s.id];
+          if (!cur) continue;
+          nextSends[s.id] = { ...cur, on };
+        }
+        return { ...prev, sends: nextSends };
+      });
+
+      if (isDemoMode) {
+        let lastSnap: MixBusSnapshot | undefined;
+        for (const s of sources) {
+          const res = demoEngineRef.current!.setSend(busIndex, {
+            kind: s.kind,
+            index: s.index,
+            on,
+            commit: true,
+            origin: 'fader',
+          });
+          if (res.snapshot) lastSnap = res.snapshot;
+        }
+        if (lastSnap) setSnapshot(lastSnap);
+        persistDemo();
+        return;
+      }
+
+      const results = await Promise.all(
+        sources.map((s) =>
+          sendWsAction((requestId) => ({
+            type: 'mix_set_send',
+            requestId,
+            busIndex,
+            kind: s.kind,
+            index: s.index,
+            on,
+            commit: true,
+            origin: 'fader',
+          })),
+        ),
+      );
+      const lastSnap = results[results.length - 1]?.snapshot;
+      if (lastSnap && selectedBusRef.current === busIndex) {
+        setSnapshot(lastSnap);
+      }
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const saveCustomGroup = useCallback((group: MixCustomGroup) => {
+    const busIndex = selectedBusRef.current;
+    setCustomGroupsByBus((prev) => upsertCustomGroupForBus(prev, busIndex, group));
+  }, []);
+
+  const deleteCustomGroup = useCallback((groupId: string) => {
+    const busIndex = selectedBusRef.current;
+    setCustomGroupsByBus((prev) => deleteCustomGroupForBus(prev, busIndex, groupId));
+  }, []);
+
   const dragMaster = useCallback(
     (levelDb: number) => {
       const busIndex = selectedBusRef.current;
@@ -1172,6 +1525,7 @@ export function useMixSession(): MixSessionController {
     prefs,
     inferredMeSourceIds,
     effectiveMeSourceIds,
+    customGroups,
     busy,
     selectBus,
     submitChat,
@@ -1180,6 +1534,14 @@ export function useMixSession(): MixSessionController {
     dragFader,
     commitFader,
     toggleSendOn,
+    dragSendPan,
+    commitSendPan,
+    setSendMode,
+    dragMultipleFaders,
+    commitMultipleFaders,
+    setMultipleSendOn,
+    saveCustomGroup,
+    deleteCustomGroup,
     dragMaster,
     commitMaster,
     undoEntry,

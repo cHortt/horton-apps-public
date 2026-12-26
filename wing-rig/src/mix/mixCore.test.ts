@@ -18,12 +18,26 @@ import {
   MIX_INFINITY_DB,
   MIX_MIN_LEVEL_DB,
   buildMusicianMasterPath,
+  buildMusicianSendPath,
   clampMusicianFaderLevelDb,
+  clampMusicianPan,
   validateMusicianMasterPath,
   validateMusicianMasterWrite,
   validateMusicianPath,
   validateMusicianWrite,
 } from './sandbox';
+import {
+  GROUP_COLOR_SWATCH_INDICES,
+  STORAGE_KEY_MIX_GROUPS,
+  applyMagneticPanDetent,
+  computeGroupDeltaTargets,
+  computeGroupMetrics,
+  deleteCustomGroupForBus,
+  formatPanLabel,
+  readCustomGroupsByBus,
+  upsertCustomGroupForBus,
+  writeCustomGroupsByBus,
+} from './customGroups';
 import {
   WING_STAGE_COLORS,
   formatMixDb,
@@ -31,7 +45,7 @@ import {
   getWingStageColor,
   resolveWingIconKind,
 } from './wingColors';
-import type { MixIntentContext, MixSourceInfo } from './types';
+import type { MixIntentContext, MixSendState, MixSourceInfo } from './types';
 
 function makeContext(overrides?: Partial<MixIntentContext>): MixIntentContext {
   const sources = overrides?.sources ?? createDemoSources();
@@ -83,20 +97,84 @@ describe('WING Stage Color & Icon Mapping', () => {
 });
 
 describe('Hard Per-Bus Sandbox Validator', () => {
-  it('allows valid ch/aux send lvl and on paths for the selected bus (dot and slash notation)', () => {
+  it('allows valid ch/aux send lvl, on, pan, and mode paths for the selected bus (dot and slash notation)', () => {
     expect(validateMusicianPath('ch.1.send.3.lvl', 3).ok).toBe(true);
     expect(validateMusicianPath('ch.40.send.3.on', 3).ok).toBe(true);
+    expect(validateMusicianPath('ch.11.send.3.pan', 3).ok).toBe(true);
+    expect(validateMusicianPath('ch.11.send.3.mode', 3).ok).toBe(true);
     expect(validateMusicianPath('aux.1.send.3.lvl', 3).ok).toBe(true);
     expect(validateMusicianPath('aux.8.send.3.on', 3).ok).toBe(true);
+    expect(validateMusicianPath('aux.4.send.3.pan', 3).ok).toBe(true);
+    expect(validateMusicianPath('aux.4.send.3.mode', 3).ok).toBe(true);
+
+    expect(buildMusicianSendPath('ch', 11, 3, 'pan')).toBe('ch.11.send.3.pan');
+    expect(buildMusicianSendPath('aux', 4, 3, 'mode')).toBe('aux.4.send.3.mode');
 
     const slash = validateMusicianPath('ch/11/send/3/lvl', 3);
     expect(slash.ok).toBe(true);
     if (slash.ok) {
       expect(slash.parsed.normalizedPath).toBe('ch.11.send.3.lvl');
     }
+    const slashPan = validateMusicianPath('/ch/11/send/3/pan', 3);
+    expect(slashPan.ok).toBe(true);
+    if (slashPan.ok) {
+      expect(slashPan.parsed.normalizedPath).toBe('ch.11.send.3.pan');
+    }
 
     expect(validateMusicianWrite('ch.15.send.3.lvl', 3, 3).ok).toBe(true);
     expect(validateMusicianWrite('aux.2.send.3.on', true, 3).ok).toBe(true);
+    expect(validateMusicianWrite('ch.11.send.3.pan', -100, 3).ok).toBe(true);
+    expect(validateMusicianWrite('ch.11.send.3.pan', 0, 3).ok).toBe(true);
+    expect(validateMusicianWrite('aux.2.send.3.pan', 100, 3).ok).toBe(true);
+    expect(validateMusicianWrite('ch.11.send.3.mode', 'PRE', 3).ok).toBe(true);
+    expect(validateMusicianWrite('aux.2.send.3.mode', 'POST', 3).ok).toBe(true);
+  });
+
+  it('rejects out-of-range pan, invalid mode, cross-bus pan/mode, and FOH pan/mode writes', () => {
+    // Pan bounds: -100..100 finite numbers only
+    for (const badPan of [-101, 101, -150, 250, Number.NaN, Number.POSITIVE_INFINITY, '0', true, null]) {
+      const res = validateMusicianWrite('ch.11.send.3.pan', badPan, 3);
+      expect(res.ok, `Expected pan=${String(badPan)} to be rejected`).toBe(false);
+      if (!res.ok) expect(res.code).toBe('INVALID_VALUE');
+    }
+
+    // Mode enum: strictly 'PRE' | 'POST'
+    for (const badMode of ['TAP', 'pre', 'post', 'GRP', '', 0, true, null]) {
+      const res = validateMusicianWrite('ch.11.send.3.mode', badMode, 3);
+      expect(res.ok, `Expected mode=${String(badMode)} to be rejected`).toBe(false);
+      if (!res.ok) expect(res.code).toBe('INVALID_VALUE');
+    }
+
+    // Cross-bus pan & mode rejected
+    const crossPan = validateMusicianWrite('ch.11.send.4.pan', -35, 3);
+    expect(crossPan.ok).toBe(false);
+    if (!crossPan.ok) expect(crossPan.code).toBe('CROSS_BUS_FORBIDDEN');
+
+    const crossMode = validateMusicianWrite('aux.1.send.2.mode', 'POST', 3);
+    expect(crossMode.ok).toBe(false);
+    if (!crossMode.ok) expect(crossMode.code).toBe('CROSS_BUS_FORBIDDEN');
+
+    // FOH console rejected for pan & mode even on valid bus path
+    const fohPan = validateMusicianWrite('ch.11.send.3.pan', 25, 3, {
+      consoleRole: 'foh',
+      consoleNodeId: 'foh-wing',
+    });
+    expect(fohPan.ok).toBe(false);
+    if (!fohPan.ok) expect(fohPan.code).toBe('CONSOLE_FORBIDDEN');
+
+    const fohMode = validateMusicianWrite('ch.11.send.3.mode', 'PRE', 3, {
+      consoleRole: 'foh',
+      consoleNodeId: 'foh-wing',
+    });
+    expect(fohMode.ok).toBe(false);
+    if (!fohMode.ok) expect(fohMode.code).toBe('CONSOLE_FORBIDDEN');
+
+    // Other send properties (pon, plink) remain strictly forbidden
+    expect(validateMusicianPath('ch.11.send.3.pon', 3).ok).toBe(false);
+    expect(validateMusicianPath('ch.11.send.3.plink', 3).ok).toBe(false);
+    expect(clampMusicianPan(-140)).toBe(-100);
+    expect(clampMusicianPan(140)).toBe(100);
+    expect(clampMusicianPan(Number.NaN)).toBe(0);
   });
 
   it('rejects other buses, FOH console, routing, preamps, EQ, channel faders, and out-of-range paths', () => {
@@ -208,6 +286,130 @@ describe('Hard Per-Bus Sandbox Validator', () => {
   });
 });
 
+describe('Pan Magnetic Center Detent & Custom Groups (WING-Q MCA) Math', () => {
+  it('snaps stereo pan magnetically to 0 (C) within ±5 and formats L/C/R labels cleanly', () => {
+    for (const v of [-5, -3, -1, 0, 1, 3, 5]) {
+      expect(applyMagneticPanDetent(v)).toBe(0);
+    }
+    expect(applyMagneticPanDetent(-6)).toBe(-6);
+    expect(applyMagneticPanDetent(6)).toBe(6);
+    expect(applyMagneticPanDetent(-35)).toBe(-35);
+    expect(applyMagneticPanDetent(42)).toBe(42);
+    expect(applyMagneticPanDetent(-150)).toBe(-100);
+    expect(applyMagneticPanDetent(150)).toBe(100);
+
+    expect(formatPanLabel(0)).toBe('C');
+    expect(formatPanLabel(-35)).toBe('L35');
+    expect(formatPanLabel(35)).toBe('R35');
+    expect(formatPanLabel(-100)).toBe('L100');
+    expect(formatPanLabel(100)).toBe('R100');
+    expect(GROUP_COLOR_SWATCH_INDICES).toHaveLength(12);
+  });
+
+  it('computes custom group average cap, min–max range, and delta drag respecting +3 dB ear-safety ceiling', () => {
+    const sends: Record<string, MixSendState> = {
+      'ch:1': { sourceId: 'ch:1', kind: 'ch', index: 1, levelDb: -11.0, on: true, pan: 0, mode: 'PRE' },
+      'ch:2': { sourceId: 'ch:2', kind: 'ch', index: 2, levelDb: -7.0, on: true, pan: 0, mode: 'PRE' },
+      'ch:3': { sourceId: 'ch:3', kind: 'ch', index: 3, levelDb: -4.0, on: false, pan: -30, mode: 'PRE' },
+      'ch:4': { sourceId: 'ch:4', kind: 'ch', index: 4, levelDb: 0.0, on: true, pan: 20, mode: 'POST' },
+    };
+
+    const metrics = computeGroupMetrics(['ch:1', 'ch:2', 'ch:3', 'ch:4'], sends);
+    expect(metrics.memberCount).toBe(4);
+    expect(metrics.minDb).toBe(-11.0);
+    expect(metrics.maxDb).toBe(0.0);
+    expect(metrics.avgDb).toBe(-5.5);
+    expect(metrics.anyOn).toBe(true);
+    expect(metrics.allOn).toBe(false);
+
+    // Shifting all members by +5 dB shifts lower channels by +5 dB and clamps the 0 dB channel at +3 dB
+    const startLevels = { 'ch:1': -11.0, 'ch:2': -7.0, 'ch:3': -4.0, 'ch:4': 0.0 };
+    const upTargets = computeGroupDeltaTargets(['ch:1', 'ch:2', 'ch:3', 'ch:4'], startLevels, 5);
+    expect(upTargets.map((t) => [t.sourceId, t.levelDb])).toEqual([
+      ['ch:1', -6.0],
+      ['ch:2', -2.0],
+      ['ch:3', 1.0],
+      ['ch:4', MIX_EAR_SAFETY_MAX_DB],
+    ]);
+
+    // Shifting down below -90 dB clamps to -∞ (-144)
+    const downTargets = computeGroupDeltaTargets(['ch:1', 'ch:4'], { 'ch:1': -85, 'ch:4': -10 }, -10);
+    expect(downTargets.map((t) => [t.sourceId, t.levelDb])).toEqual([
+      ['ch:1', MIX_INFINITY_DB],
+      ['ch:4', -20],
+    ]);
+  });
+
+  it('persists custom groups per bus in localStorage under wing-rig: prefix and supports create/edit/delete', () => {
+    expect(STORAGE_KEY_MIX_GROUPS.startsWith('wing-rig:')).toBe(true);
+    const store = new Map<string, string>();
+    const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+      },
+    });
+
+    try {
+      // Defaults to 0 groups
+      expect(readCustomGroupsByBus()).toEqual({});
+
+      // Create on Bus 3 and Bus 5 independently
+      let map = upsertCustomGroupForBus({}, 3, {
+        id: 'grp-drums',
+        name: 'Drums',
+        col: 9,
+        sourceIds: ['ch:1', 'ch:2', 'ch:3', 'ch:6'],
+      });
+      map = upsertCustomGroupForBus(map, 5, {
+        id: 'grp-vox',
+        name: 'Vocals',
+        col: 11,
+        sourceIds: ['ch:19', 'ch:20'],
+      });
+      writeCustomGroupsByBus(map);
+
+      const loaded = readCustomGroupsByBus();
+      expect(loaded[3]).toHaveLength(1);
+      expect(loaded[3][0].name).toBe('Drums');
+      expect(loaded[5]).toHaveLength(1);
+      expect(loaded[5][0].name).toBe('Vocals');
+      expect(loaded[1]).toBeUndefined();
+
+      // Edit existing group on Bus 3
+      map = upsertCustomGroupForBus(loaded, 3, {
+        id: 'grp-drums',
+        name: 'Full Kit',
+        col: 8,
+        sourceIds: ['ch:1', 'ch:2'],
+      });
+      writeCustomGroupsByBus(map);
+      expect(readCustomGroupsByBus()[3][0]).toMatchObject({
+        id: 'grp-drums',
+        name: 'Full Kit',
+        col: 8,
+        sourceIds: ['ch:1', 'ch:2'],
+      });
+
+      // Delete group on Bus 3 leaves Bus 5 intact
+      map = deleteCustomGroupForBus(readCustomGroupsByBus(), 3, 'grp-drums');
+      writeCustomGroupsByBus(map);
+      const afterDelete = readCustomGroupsByBus();
+      expect(afterDelete[3]).toBeUndefined();
+      expect(afterDelete[5]).toHaveLength(1);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage,
+      });
+    }
+  });
+});
+
 describe('LocalRuleResolver & CompositeMixIntentResolver', () => {
   const resolver = new LocalRuleResolver();
 
@@ -248,9 +450,9 @@ describe('LocalRuleResolver & CompositeMixIntentResolver', () => {
     const ctx = makeContext({
       sources: stereoSources,
       sends: {
-        'ch:15': { sourceId: 'ch:15', kind: 'ch', index: 15, levelDb: -4, on: true },
-        'ch:16': { sourceId: 'ch:16', kind: 'ch', index: 16, levelDb: -4, on: true },
-        'ch:9': { sourceId: 'ch:9', kind: 'ch', index: 9, levelDb: -6, on: true },
+        'ch:15': { sourceId: 'ch:15', kind: 'ch', index: 15, levelDb: -4, on: true, pan: -100, mode: 'PRE' },
+        'ch:16': { sourceId: 'ch:16', kind: 'ch', index: 16, levelDb: -4, on: true, pan: 100, mode: 'PRE' },
+        'ch:9': { sourceId: 'ch:9', kind: 'ch', index: 9, levelDb: -6, on: true, pan: 0, mode: 'PRE' },
       },
     });
 

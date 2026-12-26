@@ -15,11 +15,15 @@ import {
   buildMusicianMasterPath,
   buildMusicianSendPath,
   clampMusicianFaderLevelDb,
+  clampMusicianPan,
   isValidBusIndex,
+  isValidMixSendMode,
   validateMusicianMasterPath,
   validateMusicianMasterWrite,
+  validateMusicianPath,
   validateMusicianWrite,
 } from './sandbox';
+import { formatPanLabel } from './customGroups';
 import { formatMixDb } from './wingColors';
 import type {
   MixActionResponse,
@@ -28,6 +32,7 @@ import type {
   MixChangeSummary,
   MixHistoryEntry,
   MixOrigin,
+  MixSendMode,
   MixSourceKind,
 } from './types';
 
@@ -35,6 +40,21 @@ export interface DemoEnginePersistedState {
   snapshotsByBus: Record<number, MixBusSnapshot>;
   sessionStartByBus: Record<number, MixBusSnapshot>;
   historyByBus: Record<number, MixHistoryEntry[]>;
+}
+
+function hydrateSnapshotSends(snap: MixBusSnapshot): MixBusSnapshot {
+  const cloned = structuredClone(snap);
+  for (const send of Object.values(cloned.sends ?? {})) {
+    if (typeof send.pan !== 'number' || !Number.isFinite(send.pan)) {
+      send.pan = 0;
+    } else {
+      send.pan = clampMusicianPan(send.pan);
+    }
+    if (!isValidMixSendMode(send.mode)) {
+      send.mode = 'PRE';
+    }
+  }
+  return cloned;
 }
 
 /**
@@ -62,13 +82,13 @@ export class DemoMixEngine {
       for (const [k, snap] of Object.entries(persisted.snapshotsByBus ?? {})) {
         const busIdx = Number.parseInt(k, 10);
         if (isValidBusIndex(busIdx) && snap && typeof snap === 'object') {
-          this.snapshotsByBus.set(busIdx, structuredClone(snap));
+          this.snapshotsByBus.set(busIdx, hydrateSnapshotSends(snap));
         }
       }
       for (const [k, snap] of Object.entries(persisted.sessionStartByBus ?? {})) {
         const busIdx = Number.parseInt(k, 10);
         if (isValidBusIndex(busIdx) && snap && typeof snap === 'object') {
-          this.sessionStartByBus.set(busIdx, structuredClone(snap));
+          this.sessionStartByBus.set(busIdx, hydrateSnapshotSends(snap));
         }
       }
       for (const [k, list] of Object.entries(persisted.historyByBus ?? {})) {
@@ -143,7 +163,7 @@ export class DemoMixEngine {
   }
 
   /**
-   * Direct send adjustment (used by manual fader drags, ON toggles, and non-fader direct calls).
+   * Direct send adjustment (used by manual fader drags, ON toggles, pan/mode config, and direct calls).
    * Manual fader changes (`origin === 'fader'` or `commit === false`) apply to live state and
    * update the snapshot normally without creating rollback/history entries.
    */
@@ -154,6 +174,9 @@ export class DemoMixEngine {
       index: number;
       levelDb?: number;
       on?: boolean;
+      pan?: number;
+      mode?: MixSendMode;
+      path?: string;
       origin?: MixOrigin;
       requestText?: string;
       commit?: boolean;
@@ -162,6 +185,13 @@ export class DemoMixEngine {
   ): MixActionResponse {
     if (!isValidBusIndex(busIndex)) {
       return { ok: false, busIndex, code: 'INVALID_BUS', error: `Invalid bus ${busIndex}.` };
+    }
+
+    if (typeof input.path === 'string') {
+      const rawCheck = validateMusicianPath(input.path, busIndex);
+      if (!rawCheck.ok) {
+        return { ok: false, busIndex, code: rawCheck.code, error: rawCheck.error };
+      }
     }
 
     const snap = this.ensureBus(busIndex);
@@ -236,16 +266,74 @@ export class DemoMixEngine {
       }
     }
 
+    if (input.pan !== undefined) {
+      const path = buildMusicianSendPath(input.kind, input.index, busIndex, 'pan');
+      const check = validateMusicianWrite(path, input.pan, busIndex);
+      if (!check.ok) {
+        return { ok: false, busIndex, code: check.code, error: check.error };
+      }
+
+      const normalizedPan = clampMusicianPan(input.pan);
+      const beforePan = current.pan;
+      current.pan = normalizedPan;
+
+      if (shouldLogHistory && beforePan !== normalizedPan) {
+        changes.push({
+          sourceId,
+          kind: input.kind,
+          index: input.index,
+          sourceName: src.name,
+          col: src.col,
+          path,
+          param: 'pan',
+          before: beforePan,
+          after: normalizedPan,
+        });
+      }
+    }
+
+    if (input.mode !== undefined) {
+      const path = buildMusicianSendPath(input.kind, input.index, busIndex, 'mode');
+      const check = validateMusicianWrite(path, input.mode, busIndex);
+      if (!check.ok) {
+        return { ok: false, busIndex, code: check.code, error: check.error };
+      }
+
+      const beforeMode = current.mode;
+      current.mode = input.mode;
+
+      if (shouldLogHistory && beforeMode !== input.mode) {
+        changes.push({
+          sourceId,
+          kind: input.kind,
+          index: input.index,
+          sourceName: src.name,
+          col: src.col,
+          path,
+          param: 'mode',
+          before: beforeMode,
+          after: input.mode,
+        });
+      }
+    }
+
     snap.updatedAt = new Date().toISOString();
 
     let historyEntry: MixHistoryEntry | undefined;
     if (shouldLogHistory && changes.length > 0) {
       const summary = changes
-        .map((c) =>
-          c.param === 'lvl'
-            ? `${c.sourceName} ${formatMixDb(c.before as number)} → ${formatMixDb(c.after as number)}`
-            : `${c.sourceName} ${c.after ? 'ON' : 'OFF'}`,
-        )
+        .map((c) => {
+          if (c.param === 'lvl') {
+            return `${c.sourceName} ${formatMixDb(c.before as number)} → ${formatMixDb(c.after as number)}`;
+          }
+          if (c.param === 'pan') {
+            return `${c.sourceName} Pan ${formatPanLabel(c.before as number)} → ${formatPanLabel(c.after as number)}`;
+          }
+          if (c.param === 'mode') {
+            return `${c.sourceName} Mode ${String(c.after)}`;
+          }
+          return `${c.sourceName} ${c.after ? 'ON' : 'OFF'}`;
+        })
         .join(', ');
       historyEntry = {
         id: this.nextId('demo-hist'),
@@ -528,6 +616,22 @@ export class DemoMixEngine {
           before: cur,
           after: ch.before,
         });
+      } else if (ch.param === 'pan' && typeof ch.before === 'number') {
+        const cur = send.pan;
+        send.pan = clampMusicianPan(ch.before);
+        undoChanges.push({
+          ...ch,
+          before: cur,
+          after: send.pan,
+        });
+      } else if (ch.param === 'mode' && isValidMixSendMode(ch.before)) {
+        const cur = send.mode;
+        send.mode = ch.before;
+        undoChanges.push({
+          ...ch,
+          before: cur,
+          after: ch.before,
+        });
       }
     }
 
@@ -609,6 +713,48 @@ export class DemoMixEngine {
           param: 'on',
           before,
           after: baselineSend.on,
+        });
+      }
+
+      if (current.pan !== baselineSend.pan) {
+        const path = buildMusicianSendPath(baselineSend.kind, baselineSend.index, busIndex, 'pan');
+        const check = validateMusicianWrite(path, baselineSend.pan, busIndex, {
+          allowRestoreCeiling: true,
+        });
+        if (!check.ok) continue;
+        const before = current.pan;
+        current.pan = baselineSend.pan;
+        changes.push({
+          sourceId,
+          kind: baselineSend.kind,
+          index: baselineSend.index,
+          sourceName: src.name,
+          col: src.col,
+          path,
+          param: 'pan',
+          before,
+          after: baselineSend.pan,
+        });
+      }
+
+      if (current.mode !== baselineSend.mode) {
+        const path = buildMusicianSendPath(baselineSend.kind, baselineSend.index, busIndex, 'mode');
+        const check = validateMusicianWrite(path, baselineSend.mode, busIndex, {
+          allowRestoreCeiling: true,
+        });
+        if (!check.ok) continue;
+        const before = current.mode;
+        current.mode = baselineSend.mode;
+        changes.push({
+          sourceId,
+          kind: baselineSend.kind,
+          index: baselineSend.index,
+          sourceName: src.name,
+          col: src.col,
+          path,
+          param: 'mode',
+          before,
+          after: baselineSend.mode,
         });
       }
     }

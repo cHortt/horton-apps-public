@@ -10,6 +10,7 @@ import {
   Undo2,
   Zap,
 } from 'lucide-react';
+import { formatPanLabel } from './customGroups';
 import { useMixSession, type MixSessionController } from './useMixSession';
 import { formatMixDb, getConnectionDotColor, getWingStageColor } from './wingColors';
 import { WingStageIcon } from './components/WingStageIcon';
@@ -202,10 +203,20 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
           connectionStatus={session.connectionStatus}
           effectiveMeSourceIds={session.effectiveMeSourceIds}
           hideUnusedChannels={session.prefs.hideUnusedChannels}
+          customGroups={session.customGroups}
           onReturnToChat={() => setView('chat')}
+          onOpenBusPicker={() => setBusDrawerOpen(true)}
           onDragFader={session.dragFader}
           onCommitFader={session.commitFader}
           onToggleSendOn={session.toggleSendOn}
+          onDragSendPan={session.dragSendPan}
+          onCommitSendPan={session.commitSendPan}
+          onSetSendMode={session.setSendMode}
+          onDragMultipleFaders={session.dragMultipleFaders}
+          onCommitMultipleFaders={session.commitMultipleFaders}
+          onSetMultipleSendOn={session.setMultipleSendOn}
+          onSaveCustomGroup={session.saveCustomGroup}
+          onDeleteCustomGroup={session.deleteCustomGroup}
           onDragMaster={session.dragMaster}
           onCommitMaster={session.commitMaster}
         />
@@ -405,6 +416,22 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
                                       <span className="text-zinc-600">→</span>{' '}
                                       <span className="font-semibold text-white">
                                         {formatMixDb(ch.after as number)}
+                                      </span>
+                                    </>
+                                  ) : ch.param === 'pan' ? (
+                                    <>
+                                      {formatPanLabel(ch.before as number)}{' '}
+                                      <span className="text-zinc-600">→</span>{' '}
+                                      <span className="font-semibold text-white">
+                                        {formatPanLabel(ch.after as number)}
+                                      </span>
+                                    </>
+                                  ) : ch.param === 'mode' ? (
+                                    <>
+                                      {ch.before === 'POST' ? 'POST' : 'TAP'}{' '}
+                                      <span className="text-zinc-600">→</span>{' '}
+                                      <span className="font-semibold text-white">
+                                        {ch.after === 'POST' ? 'POST' : 'TAP'}
                                       </span>
                                     </>
                                   ) : (

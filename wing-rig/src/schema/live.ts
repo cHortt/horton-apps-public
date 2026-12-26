@@ -8,6 +8,7 @@ import type {
   MixHistoryEntry,
   MixOrigin,
   MixResolverKind,
+  MixSendMode,
   MixSourceKind,
 } from '../mix/types';
 
@@ -405,6 +406,9 @@ export type BridgeClientMessage =
       index: number;
       levelDb?: number;
       on?: boolean;
+      pan?: number;
+      mode?: MixSendMode;
+      path?: string;
       commit?: boolean;
       dragStartLevelDb?: number;
       origin?: MixOrigin;
