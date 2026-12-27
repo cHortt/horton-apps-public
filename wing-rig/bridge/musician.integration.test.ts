@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BridgeServerMessage } from '../src/schema/live';
 import type { MixActionResponse, MixBusSnapshot, MixCatalog, MixHistoryEntry } from '../src/mix/types';
+import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from '../src/mix/wsProtocol';
 import { MockWingServer } from './simulator/mockWingServer';
 import { SIMULATOR_DEV_BEARER } from './security/agentAuth';
 import { WingBridgeServer, buildSimulatedFohSnapJson } from './server';
@@ -644,4 +645,540 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
 
     await ws.close();
   });
+
+  it('scopes /mix musician WebSocket connections to their selected monitor bus, trims monitor input meters, isolates FOH/operator broadcasts, handles bus switching & shared-bus sync, and keeps operators unchanged', async () => {
+    const dataDir = makeTmpDir();
+    const { port, ws: operatorWs } = await startDualConsoleBridge({ readOnly: false, dataDir });
+
+    // Wait for FOH console to also reach live state on the operator connection
+    await operatorWs.waitFor(
+      (m) =>
+        m.type === 'health' &&
+        m.health.consoles.some((c) => c.consoleNodeId === 'foh-wing' && c.state === 'live'),
+      6000,
+    );
+
+    const allowedMusicianTypes = new Set<BridgeServerMessage['type']>([
+      'pong',
+      'mix_catalog',
+      'mix_bus_state',
+      'mix_bus_updated',
+      'mix_action_result',
+      'mix_meters',
+      'error',
+    ]);
+
+    const assertNoFohOrOperatorLeak = (msgs: BridgeServerMessage[], label: string) => {
+      for (const m of msgs) {
+        expect(
+          allowedMusicianTypes.has(m.type),
+          `${label} received disallowed message type "${m.type}"`,
+        ).toBe(true);
+        const serialized = JSON.stringify(m);
+        expect(serialized, `${label} leaked foh-wing`).not.toContain('foh-wing');
+        expect(serialized, `${label} leaked FOH-CONSOLE-SIM`).not.toContain('FOH-CONSOLE-SIM');
+        expect(serialized, `${label} leaked SIM-FOH`).not.toContain('SIM-FOH');
+      }
+    };
+
+    // 1. Connect musician clients using the exact /mix client URL helper (?client=mix&bus=N)
+    const baseWsUrl = `ws://127.0.0.1:${port}/ws`;
+    const bus3Url = buildMixBridgeWsUrl(baseWsUrl, 3);
+    expect(bus3Url).toBe(`ws://127.0.0.1:${port}/ws?client=mix&bus=3`);
+
+    const mus3A = await openTestWs(bus3Url);
+    const mus3B = await openTestWs(buildMixBridgeWsUrl(baseWsUrl, 3));
+    const mus4 = await openTestWs(buildMixBridgeWsUrl(baseWsUrl, 4));
+
+    // Initial messages must already be filtered (mix_catalog + mix_bus_state for selected bus, never hello/health/rig_state)
+    const initCat3A = await mus3A.waitFor((m) => m.type === 'mix_catalog');
+    const initBus3A = await mus3A.waitFor((m) => m.type === 'mix_bus_state' && m.busIndex === 3);
+    await mus3B.waitFor((m) => m.type === 'mix_bus_state' && m.busIndex === 3);
+    await mus4.waitFor((m) => m.type === 'mix_bus_state' && m.busIndex === 4);
+
+    expect(mus3A.messages[0].type).toBe('mix_catalog');
+    expect(mus3A.messages[1].type).toBe('mix_bus_state');
+    expect(initCat3A.type).toBe('mix_catalog');
+    if (initCat3A.type === 'mix_catalog') {
+      expect(initCat3A.catalog.consoleNodeId).toBe('stage-wing');
+      expect(initCat3A.catalog.buses).toHaveLength(16);
+      expect(initCat3A.catalog.sources).toHaveLength(48);
+    }
+    expect(initBus3A.type).toBe('mix_bus_state');
+
+    // Operator client still received full hello with both consoles
+    const opHello = operatorWs.messages.find((m) => m.type === 'hello');
+    expect(opHello).toBeDefined();
+    if (opHello && opHello.type === 'hello') {
+      const consoleIds = opHello.health.consoles.map((c) => c.consoleNodeId);
+      expect(consoleIds).toContain('stage-wing');
+      expect(consoleIds).toContain('foh-wing');
+    }
+
+    const readFohCh1Fader = () => {
+      const fohNode = bridge!.store.getRig().nodes.find((n) => n.id === 'foh-wing');
+      const ch1 =
+        fohNode && fohNode.kind === 'console'
+          ? fohNode.channelStrips?.find((s) => s.kind === 'ch' && s.index === 1)
+          : undefined;
+      return ch1?.faderDb;
+    };
+
+    // 2. Trigger FOH mutation, monitor desk mutation, Layer 2 rig edit, and control mode change:
+    // Operator must receive all of them; musicians must receive NONE of them.
+    const fohFdrBefore = readFohCh1Fader();
+    operatorWs.ws.send(
+      JSON.stringify({
+        type: 'sim_mutate',
+        consoleNodeId: 'foh-wing',
+        path: 'ch.1.fdr',
+        value: -2.5,
+      }),
+    );
+    await operatorWs.waitFor(
+      (m) =>
+        m.type === 'live_change' &&
+        m.event.consoleNodeId === 'foh-wing' &&
+        m.event.path === 'ch.1.fdr',
+    );
+    await operatorWs.waitFor(
+      (m) => m.type === 'rig_state' && m.consoleNodeId === 'foh-wing',
+    );
+
+    const modeRes = await fetch(`http://127.0.0.1:${port}/api/v1/mode`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SIMULATOR_DEV_BEARER}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ mode: 'service-lock', reason: 'Event active' }),
+    });
+    expect(modeRes.status).toBe(200);
+    await operatorWs.waitFor(
+      (m) => m.type === 'control_mode' && m.controlMode.mode === 'service-lock',
+    );
+
+    // 3. Meters: operator gets full dual-console `meters`, musician gets trimmed monitor-only `mix_meters`
+    operatorWs.ws.send(JSON.stringify({ type: 'subscribe_meters', intervalMs: 80 }));
+    mus3A.ws.send(JSON.stringify({ type: 'subscribe_meters', intervalMs: 80 }));
+
+    const opMeters = await operatorWs.waitFor(
+      (m) =>
+        m.type === 'meters' &&
+        m.consoles.some((c) => c.consoleNodeId === 'stage-wing') &&
+        m.consoles.some((c) => c.consoleNodeId === 'foh-wing'),
+      5000,
+    );
+    const mixMeters = await mus3A.waitFor((m) => m.type === 'mix_meters', 5000);
+
+    // Verify operator receives full dual-console meters unchanged, and legacy client helper still parses it safely
+    expect(opMeters.type).toBe('meters');
+    if (opMeters.type === 'meters') {
+      const stageOp = opMeters.consoles.find((c) => c.consoleNodeId === 'stage-wing')!;
+      expect(stageOp.readings.some((r) => r.kind === 'bus')).toBe(true);
+      expect(stageOp.readings[0]).toHaveProperty('stages');
+      expect(stageOp.readings[0]).toHaveProperty('postFaderDb');
+      const parsedFromLegacy = extractMixMetersFromMessage(opMeters);
+      expect(parsedFromLegacy).not.toBeNull();
+      expect(parsedFromLegacy!['ch:1']).toBeTypeOf('number');
+    }
+
+    // Verify musician receives ONLY trimmed ch/aux preFaderDb from monitor console
+    expect(mixMeters.type).toBe('mix_meters');
+    if (mixMeters.type === 'mix_meters') {
+      expect(mixMeters.consoleNodeId).toBe('stage-wing');
+      expect(mixMeters.readings.length).toBeGreaterThan(0);
+      for (const r of mixMeters.readings) {
+        expect(['ch', 'aux']).toContain(r.kind);
+        expect(Object.keys(r).sort()).toEqual(['index', 'kind', 'preFaderDb']);
+      }
+      const parsedFromTrimmed = extractMixMetersFromMessage(mixMeters);
+      expect(parsedFromTrimmed).not.toBeNull();
+      expect(parsedFromTrimmed!['ch:1']).toBeTypeOf('number');
+    }
+
+    operatorWs.ws.send(JSON.stringify({ type: 'unsubscribe_meters' }));
+    mus3A.ws.send(JSON.stringify({ type: 'unsubscribe_meters' }));
+
+    // 4. Shared bus sync + other-bus isolation + no global audit leak
+    const mus4CountBeforeBus3 = mus4.messages.length;
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_chat',
+        requestId: 'chat-bus3-1',
+        busIndex: 3,
+        text: 'more ch 1',
+      }),
+    );
+    const chat3Res = await mus3A.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'chat-bus3-1',
+    );
+    expect(chat3Res.type).toBe('mix_action_result');
+    if (chat3Res.type === 'mix_action_result') {
+      expect(chat3Res.result.ok).toBe(true);
+    }
+
+    // Both clients on Bus 3 receive the bus 3 update + history entry
+    const bus3UpdateA = await mus3A.waitFor(
+      (m) => m.type === 'mix_bus_updated' && m.busIndex === 3 && Boolean(m.historyEntry),
+    );
+    const bus3UpdateB = await mus3B.waitFor(
+      (m) => m.type === 'mix_bus_updated' && m.busIndex === 3 && Boolean(m.historyEntry),
+    );
+    expect(bus3UpdateA.type).toBe('mix_bus_updated');
+    expect(bus3UpdateB.type).toBe('mix_bus_updated');
+
+    // Operator still receives audit_entry and audit_history alongside musicians
+    await operatorWs.waitFor(
+      (m) => m.type === 'audit_entry' && m.entry.actor === 'musician' && m.entry.busIndex === 3,
+    );
+
+    // Send pan, mode, and master updates on Bus 3 -> mus3B receives all of them, mus4 receives none
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'send-bus3-pan',
+        busIndex: 3,
+        kind: 'ch',
+        index: 2,
+        levelDb: -7.5,
+        on: true,
+        pan: -25,
+        mode: 'POST',
+        commit: true,
+        origin: 'fader',
+      }),
+    );
+    await mus3A.waitFor((m) => m.type === 'mix_action_result' && m.requestId === 'send-bus3-pan');
+    await mus3B.waitFor(
+      (m) =>
+        m.type === 'mix_bus_updated' &&
+        m.busIndex === 3 &&
+        m.snapshot.sends['ch:2'].levelDb === -7.5 &&
+        m.snapshot.sends['ch:2'].pan === -25 &&
+        m.snapshot.sends['ch:2'].mode === 'POST',
+    );
+
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_set_master',
+        requestId: 'master-bus3-1',
+        busIndex: 3,
+        levelDb: -1.5,
+      }),
+    );
+    await mus3A.waitFor((m) => m.type === 'mix_action_result' && m.requestId === 'master-bus3-1');
+    await mus3B.waitFor(
+      (m) => m.type === 'mix_bus_updated' && m.busIndex === 3 && m.snapshot.masterDb === -1.5,
+    );
+
+    // Ping mus4 as a round-trip barrier to confirm no Bus 3 messages were delivered to mus4
+    mus4.ws.send(JSON.stringify({ type: 'ping', ts: 111 }));
+    await mus4.waitFor((m) => m.type === 'pong' && m.ts === 111);
+    const mus4NewDuringBus3 = mus4.messages
+      .slice(mus4CountBeforeBus3)
+      .filter((m) => m.type !== 'pong');
+    expect(mus4NewDuringBus3).toEqual([]);
+
+    // 5. Create Bus 4 history, then switch mus3B from Bus 3 -> Bus 4
+    mus4.ws.send(
+      JSON.stringify({
+        type: 'mix_chat',
+        requestId: 'chat-bus4-1',
+        busIndex: 4,
+        text: 'more ch 2',
+      }),
+    );
+    await mus4.waitFor((m) => m.type === 'mix_action_result' && m.requestId === 'chat-bus4-1');
+
+    mus3B.ws.send(JSON.stringify({ type: 'mix_get_bus', requestId: 'switch-to-4', busIndex: 4 }));
+    const switchedState = await mus3B.waitFor(
+      (m) => m.type === 'mix_bus_state' && m.requestId === 'switch-to-4',
+    );
+    expect(switchedState.type).toBe('mix_bus_state');
+    if (switchedState.type === 'mix_bus_state') {
+      expect(switchedState.busIndex).toBe(4);
+      expect(switchedState.history.length).toBeGreaterThan(0);
+      expect(switchedState.history.every((h) => h.busIndex === 4)).toBe(true);
+    }
+
+    // Subsequent Bus 3 edit must go to mus3A, NOT mus3B (now on Bus 4)
+    const mus3BCountAfterSwitch = mus3B.messages.length;
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'send-bus3-after-switch',
+        busIndex: 3,
+        kind: 'ch',
+        index: 3,
+        levelDb: -9,
+        commit: false,
+        origin: 'fader',
+      }),
+    );
+    await mus3A.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'send-bus3-after-switch',
+    );
+    mus3B.ws.send(JSON.stringify({ type: 'ping', ts: 222 }));
+    await mus3B.waitFor((m) => m.type === 'pong' && m.ts === 222);
+    const mus3BUnexpectedBus3 = mus3B.messages
+      .slice(mus3BCountAfterSwitch)
+      .filter((m) => m.type !== 'pong');
+    expect(mus3BUnexpectedBus3).toEqual([]);
+
+    // Subsequent Bus 4 edit must go to BOTH mus4 and mus3B, NOT mus3A
+    const mus3ACountBeforeBus4 = mus3A.messages.length;
+    mus4.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'send-bus4-sync',
+        busIndex: 4,
+        kind: 'ch',
+        index: 4,
+        levelDb: -6.5,
+        commit: false,
+        origin: 'fader',
+      }),
+    );
+    await mus4.waitFor((m) => m.type === 'mix_action_result' && m.requestId === 'send-bus4-sync');
+    await mus3B.waitFor(
+      (m) =>
+        m.type === 'mix_bus_updated' &&
+        m.busIndex === 4 &&
+        m.snapshot.sends['ch:4'].levelDb === -6.5,
+    );
+    mus3A.ws.send(JSON.stringify({ type: 'ping', ts: 333 }));
+    await mus3A.waitFor((m) => m.type === 'pong' && m.ts === 333);
+    const mus3AUnexpectedBus4 = mus3A.messages
+      .slice(mus3ACountBeforeBus4)
+      .filter((m) => m.type !== 'pong');
+    expect(mus3AUnexpectedBus4).toEqual([]);
+
+    // 6. Disconnect and reconnect restores subscription for the currently selected bus (Bus 4)
+    await mus3B.close();
+    const mus3BReconnected = await openTestWs(buildMixBridgeWsUrl(baseWsUrl, 4));
+    await mus3BReconnected.waitFor((m) => m.type === 'mix_bus_state' && m.busIndex === 4);
+    mus4.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'send-bus4-reconnect-sync',
+        busIndex: 4,
+        kind: 'ch',
+        index: 5,
+        levelDb: -5.5,
+        commit: false,
+        origin: 'fader',
+      }),
+    );
+    await mus3BReconnected.waitFor(
+      (m) =>
+        m.type === 'mix_bus_updated' &&
+        m.busIndex === 4 &&
+        m.snapshot.sends['ch:5'].levelDb === -5.5,
+    );
+
+    // 7. Musician connection cannot invoke operator/FOH commands or write to non-monitor targets
+    const fohFdrAfterOpMutate = readFohCh1Fader();
+    expect(fohFdrAfterOpMutate).toBe(-2.5);
+    expect(fohFdrAfterOpMutate).not.toBe(fohFdrBefore);
+
+    const errStart = mus3A.messages.length;
+    mus3A.ws.send(JSON.stringify({ type: 'get_audit_history', limit: 20 }));
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'set_control_mode',
+        requestId: 'bad-mode',
+        mode: 'rehearsal',
+        pin: '1234',
+      }),
+    );
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'execute_push',
+        requestId: 'bad-push',
+        entries: [],
+        confirmations: {},
+      }),
+    );
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'sim_mutate',
+        consoleNodeId: 'foh-wing',
+        path: 'ch.1.fdr',
+        value: 5,
+      }),
+    );
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'bad-non-monitor-send',
+        busIndex: 3,
+        kind: 'main' as unknown as 'ch',
+        index: 1,
+        levelDb: -3,
+      }),
+    );
+    mus3A.ws.send(
+      JSON.stringify({
+        type: 'mix_set_master',
+        requestId: 'bad-main-master',
+        busIndex: 3,
+        levelDb: -3,
+        path: 'main.1.fdr',
+      }),
+    );
+
+    await mus3A.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'bad-main-master',
+    );
+    const forbiddenErrors = mus3A.messages
+      .slice(errStart)
+      .filter((m) => m.type === 'error' && m.code === 'MUSICIAN_OP_FORBIDDEN');
+    expect(forbiddenErrors).toHaveLength(4);
+
+    const badSendReply = mus3A.messages.find(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'bad-non-monitor-send',
+    );
+    expect(badSendReply?.type === 'mix_action_result' && badSendReply.result.ok).toBe(false);
+    const badMasterReply = mus3A.messages.find(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'bad-main-master',
+    );
+    expect(badMasterReply?.type === 'mix_action_result' && badMasterReply.result.ok).toBe(false);
+
+    // FOH simulator remained completely untouched by all musician attempts
+    expect(readFohCh1Fader()).toBe(fohFdrAfterOpMutate);
+
+    // Final global invariant: zero FOH data and zero disallowed message types on any musician client
+    assertNoFohOrOperatorLeak(mus3A.messages, 'mus3A');
+    assertNoFohOrOperatorLeak(mus3B.messages, 'mus3B');
+    assertNoFohOrOperatorLeak(mus4.messages, 'mus4');
+    assertNoFohOrOperatorLeak(mus3BReconnected.messages, 'mus3BReconnected');
+
+    await mus3A.close();
+    await mus4.close();
+    await mus3BReconnected.close();
+    await operatorWs.close();
+  });
+
+  it('never falls back to FOH or leaks FOH data/meters to musician clients when the monitor console is unavailable', async () => {
+    fohSim = new MockWingServer({
+      name: 'FOH-ONLY-SIM',
+      model: 'wing-compact',
+      serial: 'SIM-FOH-9001',
+      firmware: '3.1.2-sim',
+      initialSnapJson: buildSimulatedFohSnapJson(),
+      host: '127.0.0.1',
+      tcpPort: 0,
+      udpPort: 0,
+      tcpLocked: false,
+    });
+    await fohSim.start();
+
+    bridge = new WingBridgeServer({
+      host: '127.0.0.1',
+      port: 0,
+      mode: 'simulator',
+      readOnly: false,
+      initialPin: '1234',
+      skipBroadcastDiscovery: true,
+      discoveryIntervalMs: 0,
+      meterBroadcastIntervalMs: 80,
+      simulators: [{ consoleNodeId: 'foh-wing', server: fohSim }],
+      initialBindings: [
+        {
+          consoleNodeId: 'foh-wing',
+          serial: fohSim.serial,
+          expectedName: fohSim.name,
+          model: fohSim.model,
+          staticIp: fohSim.address,
+          port: fohSim.tcpPort,
+          role: 'foh',
+        },
+      ],
+    });
+
+    const { port } = await bridge.start();
+    const operatorWs = await openTestWs(`ws://127.0.0.1:${port}/ws`);
+    await operatorWs.waitFor(
+      (m) =>
+        m.type === 'health' &&
+        m.health.consoles.some((c) => c.consoleNodeId === 'foh-wing' && c.state === 'live'),
+      6000,
+    );
+
+    const musicianWs = await openTestWs(buildMixBridgeWsUrl(`ws://127.0.0.1:${port}/ws`, 3));
+    const initErr = await musicianWs.waitFor(
+      (m) => m.type === 'error' && m.code === 'MONITOR_CONSOLE_UNAVAILABLE',
+    );
+    expect(initErr.type).toBe('error');
+
+    // Subscribe both operator and musician to meters; operator gets FOH meters, musician gets NONE
+    operatorWs.ws.send(JSON.stringify({ type: 'subscribe_meters', intervalMs: 80 }));
+    musicianWs.ws.send(JSON.stringify({ type: 'subscribe_meters', intervalMs: 80 }));
+    await operatorWs.waitFor(
+      (m) => m.type === 'meters' && m.consoles.some((c) => c.consoleNodeId === 'foh-wing'),
+      5000,
+    );
+
+    const readFohCh1Bus1Send = () => {
+      const fohNode = bridge!.store.getRig().nodes.find((n) => n.id === 'foh-wing');
+      const ch1 =
+        fohNode && fohNode.kind === 'console'
+          ? fohNode.channelStrips?.find((s) => s.kind === 'ch' && s.index === 1)
+          : undefined;
+      return ch1?.busSends.find((b) => b.busIndex === 1)?.levelDb;
+    };
+
+    // Musician writes & reads must reject with MONITOR_CONSOLE_UNAVAILABLE and never touch FOH
+    const fohSendBefore = readFohCh1Bus1Send();
+    musicianWs.ws.send(
+      JSON.stringify({
+        type: 'mix_set_send',
+        requestId: 'foh-only-write',
+        busIndex: 1,
+        kind: 'ch',
+        index: 1,
+        levelDb: -2,
+        commit: true,
+      }),
+    );
+    const writeReply = await musicianWs.waitFor(
+      (m) => m.type === 'mix_action_result' && m.requestId === 'foh-only-write',
+    );
+    expect(writeReply.type).toBe('mix_action_result');
+    if (writeReply.type === 'mix_action_result') {
+      expect(writeReply.result.ok).toBe(false);
+      expect(writeReply.result.code).toBe('MONITOR_CONSOLE_UNAVAILABLE');
+    }
+    expect(readFohCh1Bus1Send()).toBe(fohSendBefore);
+
+    // Mutate FOH -> operator receives live_change, musician receives nothing
+    operatorWs.ws.send(
+      JSON.stringify({
+        type: 'sim_mutate',
+        consoleNodeId: 'foh-wing',
+        path: 'ch.1.fdr',
+        value: -4,
+      }),
+    );
+    await operatorWs.waitFor(
+      (m) => m.type === 'live_change' && m.event.consoleNodeId === 'foh-wing',
+    );
+
+    // Barrier ping to ensure all queued frames arrived
+    musicianWs.ws.send(JSON.stringify({ type: 'ping', ts: 999 }));
+    await musicianWs.waitFor((m) => m.type === 'pong' && m.ts === 999);
+
+    for (const m of musicianWs.messages) {
+      expect(['error', 'mix_action_result', 'pong']).toContain(m.type);
+      const serialized = JSON.stringify(m);
+      expect(serialized).not.toContain('foh-wing');
+      expect(serialized).not.toContain('FOH-ONLY-SIM');
+      expect(serialized).not.toContain('SIM-FOH');
+    }
+
+    await musicianWs.close();
+    await operatorWs.close();
+  });
 });
+

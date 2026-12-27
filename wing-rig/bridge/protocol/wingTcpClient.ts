@@ -1,6 +1,10 @@
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
-import type { LiveMeterReading, LiveMeterStageReading } from '../../src/schema/live';
+import type {
+  LiveMeterReading,
+  LiveMeterStageReading,
+  MixMeterReading,
+} from '../../src/schema/live';
 import {
   WING_CH_AUDIO_ENGINE,
   WING_CH_METERS,
@@ -600,6 +604,60 @@ export class WingTcpClient extends EventEmitter {
       timestamp: new Date(nowMs).toISOString(),
       windowMs,
       sampleCount: maxSampleCount,
+      readings,
+    };
+  }
+
+  /**
+   * Computes trimmed pre-fader input meters (`ch` & `aux` only) for musician `/mix` clients,
+   * avoiding RMS/post-fader/bus/main/mtx computations when only musicians subscribe.
+   */
+  getPreFaderInputMeters(options?: {
+    windowMs?: number;
+    nowMs?: number;
+    minSeq?: number;
+  }): {
+    timestamp: string;
+    readings: MixMeterReading[];
+  } {
+    const nowMs = options?.nowMs ?? Date.now();
+    const windowMs = Math.max(50, Math.min(this.meterRetentionMs, options?.windowMs ?? 400));
+    const cutoff = nowMs - windowMs;
+    const minSeq = options?.minSeq ?? 0;
+    const readings: MixMeterReading[] = [];
+
+    for (const [key, samples] of this.meterRing.entries()) {
+      const meta = this.meterMeta.get(key);
+      if (!meta || (meta.kind !== 'ch' && meta.kind !== 'aux')) continue;
+
+      let peak = WING_METER_FLOOR_DB;
+      let matchedAny = false;
+      for (let i = 0; i < samples.length; i += 1) {
+        const s = samples[i];
+        if (s.tsMs >= cutoff && s.seq >= minSeq) {
+          matchedAny = true;
+          if (s.preFaderDb > peak) peak = s.preFaderDb;
+        }
+      }
+      if (!matchedAny) {
+        if (minSeq > 0 || samples.length === 0) continue;
+        peak = samples[samples.length - 1].preFaderDb;
+      }
+
+      readings.push({
+        kind: meta.kind,
+        index: meta.index,
+        preFaderDb: roundDb(peak),
+      });
+    }
+
+    readings.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'ch' ? -1 : 1;
+      return a.index - b.index;
+    });
+
+    return {
+      timestamp: new Date(nowMs).toISOString(),
       readings,
     };
   }

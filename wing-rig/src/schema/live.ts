@@ -203,6 +203,14 @@ export interface LiveConsoleMeters {
   readings: LiveMeterReading[];
 }
 
+export interface MixMeterReading {
+  kind: MixSourceKind;
+  /** 1-based channel (1..40) or aux (1..8) index */
+  index: number;
+  /** Short-window pre-fader peak level in dBFS (floor -90) */
+  preFaderDb: number;
+}
+
 export type BridgeControlMode = 'read-only' | 'rehearsal' | 'service-lock';
 
 export interface BridgeControlModeInfo {
@@ -372,6 +380,12 @@ export type BridgeServerMessage =
       busIndex: number;
       snapshot: MixBusSnapshot;
       historyEntry?: MixHistoryEntry;
+    }
+  | {
+      type: 'mix_meters';
+      consoleNodeId: string;
+      timestamp: string;
+      readings: MixMeterReading[];
     }
   | {
       type: 'error';

@@ -111,6 +111,9 @@ export interface MixSessionController {
   setMetersActive: (active: boolean) => void;
 }
 
+import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from './wsProtocol';
+export { buildMixBridgeWsUrl, extractMixMetersFromMessage };
+
 export function markMessageUndoneByRollbackId(
   messages: MixChatMessage[],
   rollbackId: string,
@@ -478,7 +481,10 @@ export function useMixSession(): MixSessionController {
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const wsUrl = buildDefaultBridgeWsUrl(window.location);
+    const wsUrl = buildMixBridgeWsUrl(
+      buildDefaultBridgeWsUrl(window.location),
+      selectedBusRef.current,
+    );
     setConnectionStatus('reconnecting');
 
     const enterAutoFallback = () => {
@@ -610,18 +616,9 @@ export function useMixSession(): MixSessionController {
         return;
       }
 
-      if (msg.type === 'meters') {
-        const mon =
-          msg.consoles.find(
-            (c) => !/(^|[-_])foh($|[-_])/i.test(c.consoleNodeId),
-          ) ?? msg.consoles[0];
-        if (mon) {
-          const nextMeters: Record<string, number> = {};
-          for (const r of mon.readings) {
-            if (r.kind === 'ch' || r.kind === 'aux') {
-              nextMeters[`${r.kind}:${r.index}`] = r.preFaderDb;
-            }
-          }
+      if (msg.type === 'mix_meters' || msg.type === 'meters') {
+        const nextMeters = extractMixMetersFromMessage(msg);
+        if (nextMeters) {
           setMetersBySourceId(nextMeters);
         }
       }
