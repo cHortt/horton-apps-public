@@ -45,6 +45,8 @@ import {
   getWingStageColor,
   resolveWingIconKind,
 } from './wingColors';
+import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from './useMixSession';
+import type { BridgeServerMessage } from '../schema/live';
 import type { MixIntentContext, MixSendState, MixSourceInfo } from './types';
 
 function makeContext(overrides?: Partial<MixIntentContext>): MixIntentContext {
@@ -569,3 +571,125 @@ describe('Demo Data Shape (16 buses, 48 sources, generic labels)', () => {
     expect(createDemoBusSnapshot(1, catalog.sources).sends['ch:40'].levelDb).toBe(MIX_INFINITY_DB);
   });
 });
+
+describe('Musician WebSocket Handshake & Legacy Meter Compatibility', () => {
+  it('appends client=mix and valid selected bus query params while preserving /ws path', () => {
+    expect(buildMixBridgeWsUrl('ws://localhost:8765/ws', 3)).toBe(
+      'ws://localhost:8765/ws?client=mix&bus=3',
+    );
+    expect(buildMixBridgeWsUrl('wss://localhost:8443/ws', 16)).toBe(
+      'wss://localhost:8443/ws?client=mix&bus=16',
+    );
+    // Out-of-range bus omits bus param while preserving client=mix marker
+    expect(buildMixBridgeWsUrl('ws://localhost:8765/ws', 0)).toBe(
+      'ws://localhost:8765/ws?client=mix',
+    );
+    expect(buildMixBridgeWsUrl('ws://localhost:8765/ws', 17)).toBe(
+      'ws://localhost:8765/ws?client=mix',
+    );
+  });
+
+  it('extracts ch/aux preFaderDb from trimmed mix_meters and legacy full meters while rejecting FOH', () => {
+    const trimmedMsg: BridgeServerMessage = {
+      type: 'mix_meters',
+      consoleNodeId: 'stage-wing',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      readings: [
+        { kind: 'ch', index: 1, preFaderDb: -18.5 },
+        { kind: 'aux', index: 2, preFaderDb: -24.0 },
+      ],
+    };
+    expect(extractMixMetersFromMessage(trimmedMsg)).toEqual({
+      'ch:1': -18.5,
+      'aux:2': -24.0,
+    });
+
+    // Reject FOH even on trimmed mix_meters
+    const fohTrimmed: BridgeServerMessage = {
+      type: 'mix_meters',
+      consoleNodeId: 'foh-wing',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      readings: [{ kind: 'ch', index: 1, preFaderDb: -6 }],
+    };
+    expect(extractMixMetersFromMessage(fohTrimmed)).toBeNull();
+
+    // Legacy full meters frame from older bridge with both FOH and monitor consoles
+    const legacyFullMsg: BridgeServerMessage = {
+      type: 'meters',
+      consoles: [
+        {
+          consoleNodeId: 'foh-wing',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          windowMs: 250,
+          sampleCount: 3,
+          readings: [
+            {
+              kind: 'ch',
+              index: 1,
+              inputDb: -5,
+              preFaderDb: -5,
+              postFaderDb: -5,
+              peakDb: -5,
+              rmsDb: -9,
+              signalPresent: true,
+              clip: false,
+            },
+          ],
+        },
+        {
+          consoleNodeId: 'stage-wing',
+          timestamp: '2026-01-01T00:00:00.000Z',
+          windowMs: 250,
+          sampleCount: 3,
+          readings: [
+            {
+              kind: 'ch',
+              index: 5,
+              inputDb: -12,
+              preFaderDb: -14.2,
+              postFaderDb: -16,
+              peakDb: -16,
+              rmsDb: -20,
+              signalPresent: true,
+              clip: false,
+            },
+            {
+              kind: 'aux',
+              index: 1,
+              inputDb: -22,
+              preFaderDb: -23.5,
+              postFaderDb: -25,
+              peakDb: -25,
+              rmsDb: -30,
+              signalPresent: true,
+              clip: false,
+            },
+            {
+              kind: 'bus',
+              index: 3,
+              inputDb: -10,
+              preFaderDb: -10,
+              postFaderDb: -10,
+              peakDb: -10,
+              rmsDb: -14,
+              signalPresent: true,
+              clip: false,
+            },
+          ],
+        },
+      ],
+    };
+    expect(extractMixMetersFromMessage(legacyFullMsg)).toEqual({
+      'ch:5': -14.2,
+      'aux:1': -23.5,
+    });
+
+    // Legacy full meters frame with ONLY FOH must never fall back to FOH
+    const legacyFohOnly: BridgeServerMessage = {
+      type: 'meters',
+      consoles: [legacyFullMsg.consoles[0]],
+    };
+    expect(extractMixMetersFromMessage(legacyFohOnly)).toBeNull();
+  });
+});
+

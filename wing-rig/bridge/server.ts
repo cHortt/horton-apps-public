@@ -19,6 +19,7 @@ import type {
   LivePushPreview,
   LiveRollbackRecord,
   MeterEntityKind,
+  MixMeterReading,
   WingDiscoveryInfo,
   WingPrimitiveValue,
 } from '../src/schema/live';
@@ -45,12 +46,78 @@ import { MusicianMixService } from './api/musicianService';
 import { AuditLogStore } from './store/auditLog';
 import { BridgeStore } from './store/bridgeStore';
 import { MockWingServer } from './simulator/mockWingServer';
-import type { MixIntentResolver, MixOrigin, MixSourceKind } from '../src/mix/types';
+import { isValidBusIndex } from '../src/mix/sandbox';
+import type {
+  MixBusSnapshot,
+  MixHistoryEntry,
+  MixIntentResolver,
+  MixOrigin,
+  MixSourceKind,
+} from '../src/mix/types';
 
 export const BRIDGE_VERSION = '0.5.0-phase3-mix';
 const MAX_RECENT_CHANGES = 60;
 const MAX_ROLLBACK_RECORDS = 20;
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB safety limit for /api/v1 & /mcp POST bodies
+
+type WsClientProfile = 'operator' | 'mix';
+
+interface WsClientSession {
+  client: WsClient;
+  profile: WsClientProfile;
+  /** Currently selected monitor bus (1..16) for musician `/mix` clients; null until selected */
+  selectedBusIndex: number | null;
+}
+
+/**
+ * Explicit allowlist of server->client WebSocket message types permitted for `/mix` musician clients.
+ * Ensures operator-only broadcasts (hello, rig_state, health, live_change, audit_*, control_mode, full meters)
+ * can never accidentally leak to musician connections.
+ */
+const MUSICIAN_ALLOWED_SERVER_MESSAGE_TYPES: ReadonlySet<BridgeServerMessage['type']> = new Set([
+  'pong',
+  'mix_catalog',
+  'mix_bus_state',
+  'mix_bus_updated',
+  'mix_action_result',
+  'mix_meters',
+  'error',
+]);
+
+/**
+ * Explicit allowlist of client->server WebSocket commands permitted on `/mix` musician connections.
+ * Prevents musician connections from invoking operator/FOH control, audit, or rig-mutation commands.
+ */
+const MUSICIAN_ALLOWED_CLIENT_MESSAGE_TYPES: ReadonlySet<BridgeClientMessage['type']> = new Set([
+  'ping',
+  'subscribe_meters',
+  'unsubscribe_meters',
+  'mix_get_catalog',
+  'mix_get_bus',
+  'mix_set_send',
+  'mix_set_master',
+  'mix_chat',
+  'mix_undo',
+  'mix_reset',
+]);
+
+function parseWsClientHandshake(searchParams: URLSearchParams): {
+  profile: WsClientProfile;
+  selectedBusIndex: number | null;
+} {
+  const rawProfile = (searchParams.get('client') ?? searchParams.get('profile') ?? '')
+    .trim()
+    .toLowerCase();
+  if (rawProfile !== 'mix' && rawProfile !== 'musician') {
+    return { profile: 'operator', selectedBusIndex: null };
+  }
+  const rawBus = searchParams.get('bus');
+  const parsedBus = rawBus ? Number.parseInt(rawBus, 10) : Number.NaN;
+  return {
+    profile: 'mix',
+    selectedBusIndex: isValidBusIndex(parsedBus) ? parsedBus : null,
+  };
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -166,7 +233,9 @@ export class WingBridgeServer {
 
   private readonly simulatorsByNodeId = new Map<string, MockWingServer>();
   private readonly runtimes = new Map<string, ManagedConsoleRuntime>();
+  private readonly clientSessions = new Map<string, WsClientSession>();
   private readonly meterSubscribers = new Map<string, WsClient>();
+  private meterPollIntervalMs: number;
   private meterBroadcastTimer: ReturnType<typeof setInterval> | null = null;
   private discoveredBySerial = new Map<string, WingDiscoveryInfo>();
   private recentChanges: LiveChangeEvent[] = [];
@@ -188,6 +257,7 @@ export class WingBridgeServer {
       65,
       Math.min(500, options.meterBroadcastIntervalMs ?? 100),
     );
+    this.meterPollIntervalMs = this.meterBroadcastIntervalMs;
 
     this.store = new BridgeStore({
       dataDir: options.dataDir,
@@ -244,12 +314,12 @@ export class WingBridgeServer {
       auditLog: this.auditLog,
       confirmTokenTtlMs: options.confirmTokenTtlMs,
       onControlModeChanged: (info) => {
-        this.broadcast({ type: 'control_mode', controlMode: info });
+        this.broadcastToOperators({ type: 'control_mode', controlMode: info });
         this.broadcastHealth();
       },
       onAuditEntryAppended: (entry) => {
-        this.broadcast({ type: 'audit_entry', entry });
-        this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
+        this.broadcastToOperators({ type: 'audit_entry', entry });
+        this.broadcastToOperators({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
         this.broadcastHealth();
       },
     });
@@ -282,17 +352,12 @@ export class WingBridgeServer {
       webhookUrl: options.mixWebhookUrl,
       webhookSecret: options.mixWebhookSecret,
       onAuditEntryAppended: (entry) => {
-        this.broadcast({ type: 'audit_entry', entry });
-        this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
+        this.broadcastToOperators({ type: 'audit_entry', entry });
+        this.broadcastToOperators({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
         this.broadcastHealth();
       },
       onBusUpdated: (busIndex, snapshot, historyEntry) => {
-        this.broadcast({
-          type: 'mix_bus_updated',
-          busIndex,
-          snapshot,
-          ...(historyEntry ? { historyEntry } : {}),
-        });
+        this.broadcastBusUpdate(busIndex, snapshot, historyEntry);
       },
     });
 
@@ -309,6 +374,7 @@ export class WingBridgeServer {
         void this.handleWsMessage(client, text);
       },
       onClose: (client) => {
+        this.clientSessions.delete(client.id);
         this.pinAuth.removeClient(client.id);
         this.removeMeterSubscriber(client.id);
         this.broadcastHealth();
@@ -321,16 +387,24 @@ export class WingBridgeServer {
   }
 
   /**
-   * Resolves the bound Monitor Console strictly (never FOH).
+   * Resolves the bound Monitor Console runtime strictly (never FOH).
    */
-  private resolveMonitorConsoleHandle() {
+  private resolveMonitorConsoleRuntime(): ManagedConsoleRuntime | undefined {
     const all = Array.from(this.runtimes.values()).filter(
       (rt) =>
         rt.binding.role !== 'foh' && !/(^|[-_])foh($|[-_])/i.test(rt.binding.consoleNodeId),
     );
-    const chosen =
+    return (
       all.find((rt) => rt.binding.role === 'stage' || rt.binding.consoleNodeId === 'stage-wing') ??
-      all[0];
+      all[0]
+    );
+  }
+
+  /**
+   * Resolves the bound Monitor Console strictly (never FOH).
+   */
+  private resolveMonitorConsoleHandle() {
+    const chosen = this.resolveMonitorConsoleRuntime();
     if (!chosen || !chosen.client) return undefined;
     const client = chosen.client;
     return {
@@ -458,6 +532,7 @@ export class WingBridgeServer {
       this.meterBroadcastTimer = null;
     }
     this.meterSubscribers.clear();
+    this.clientSessions.clear();
 
     for (const rt of this.runtimes.values()) {
       rt.client?.stop();
@@ -770,8 +845,8 @@ export class WingBridgeServer {
       changes: auditChanges,
       rollbackId,
     });
-    this.broadcast({ type: 'audit_entry', entry: auditEntry });
-    this.broadcast({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
+    this.broadcastToOperators({ type: 'audit_entry', entry: auditEntry });
+    this.broadcastToOperators({ type: 'audit_history', entries: this.auditLog.getRecent(60) });
 
     this.pinAuth.touch(clientId);
     this.broadcastHealth();
@@ -901,11 +976,17 @@ export class WingBridgeServer {
           runtimeRef.status.error = undefined;
         }
         this.broadcastHealth();
+        if (state === 'live' && this.resolveMonitorConsoleRuntime() === runtimeRef) {
+          this.broadcastMusicianMonitorSync(true);
+        }
       });
 
       client.on('tcplock', (locked: boolean) => {
         runtimeRef.status.tcpLocked = locked;
         this.broadcastHealth();
+        if (this.resolveMonitorConsoleRuntime() === runtimeRef) {
+          this.broadcastMusicianMonitorSync(false);
+        }
       });
 
       client.on('error', (err: Error) => {
@@ -926,7 +1007,7 @@ export class WingBridgeServer {
         };
         runtimeRef.status.lastChangeAt = evt.timestamp;
         this.recentChanges = [changeEvent, ...this.recentChanges].slice(0, MAX_RECENT_CHANGES);
-        this.broadcast({ type: 'live_change', event: changeEvent });
+        this.broadcastToOperators({ type: 'live_change', event: changeEvent });
       });
 
       client.on('snapshot', (rawSnapJson: string) => {
@@ -939,7 +1020,7 @@ export class WingBridgeServer {
           runtimeRef.status.tcpLocked = client.isTcpLocked;
           runtimeRef.status.lastSyncedAt = new Date().toISOString();
           runtimeRef.status.stats = result.stats;
-          this.broadcast({
+          this.broadcastToOperators({
             type: 'rig_state',
             rig: result.rig,
             source: 'live-console',
@@ -954,43 +1035,70 @@ export class WingBridgeServer {
         }
       });
 
-      if (this.meterSubscribers.size > 0) {
-        client.setMeterStreaming(true, this.meterBroadcastIntervalMs);
-      }
       client.start();
+    }
+
+    this.syncConsoleMeterStreaming();
+  }
+
+  private syncConsoleMeterStreaming(intervalMs = this.meterPollIntervalMs): void {
+    let hasOperator = false;
+    let hasMusician = false;
+
+    for (const [id, client] of Array.from(this.meterSubscribers.entries())) {
+      if (!client.isOpen()) {
+        this.meterSubscribers.delete(id);
+        continue;
+      }
+      const session = this.clientSessions.get(id);
+      if (session?.profile === 'mix') {
+        hasMusician = true;
+      } else {
+        hasOperator = true;
+      }
+    }
+
+    const monitorRuntime = this.resolveMonitorConsoleRuntime();
+    for (const rt of this.runtimes.values()) {
+      if (!rt.client) continue;
+      const shouldStream = hasOperator || (hasMusician && rt === monitorRuntime);
+      if (shouldStream) {
+        if (!rt.client.isMeterStreaming) {
+          rt.client.setMeterStreaming(true, intervalMs);
+        }
+      } else if (rt.client.isMeterStreaming) {
+        rt.client.setMeterStreaming(false);
+      }
+    }
+
+    if (hasOperator || hasMusician) {
+      if (!this.meterBroadcastTimer) {
+        this.startMeterBroadcastLoop();
+      }
+    } else if (this.meterBroadcastTimer) {
+      clearInterval(this.meterBroadcastTimer);
+      this.meterBroadcastTimer = null;
     }
   }
 
   private addMeterSubscriber(client: WsClient, requestedIntervalMs?: number): void {
-    const wasEmpty = this.meterSubscribers.size === 0;
+    const wasSubscribed = this.meterSubscribers.has(client.id);
     this.meterSubscribers.set(client.id, client);
 
-    const intervalMs =
-      typeof requestedIntervalMs === 'number' && Number.isFinite(requestedIntervalMs)
-        ? Math.max(65, Math.min(500, Math.round(requestedIntervalMs)))
-        : this.meterBroadcastIntervalMs;
+    if (typeof requestedIntervalMs === 'number' && Number.isFinite(requestedIntervalMs)) {
+      this.meterPollIntervalMs = Math.max(65, Math.min(500, Math.round(requestedIntervalMs)));
+    }
 
-    if (wasEmpty) {
-      for (const rt of this.runtimes.values()) {
-        rt.client?.setMeterStreaming(true, intervalMs);
-      }
-      this.startMeterBroadcastLoop();
+    this.syncConsoleMeterStreaming(this.meterPollIntervalMs);
+    if (!wasSubscribed) {
       this.broadcastHealth();
     }
   }
 
   private removeMeterSubscriber(clientId: string): void {
     if (!this.meterSubscribers.delete(clientId)) return;
-    if (this.meterSubscribers.size === 0) {
-      if (this.meterBroadcastTimer) {
-        clearInterval(this.meterBroadcastTimer);
-        this.meterBroadcastTimer = null;
-      }
-      for (const rt of this.runtimes.values()) {
-        rt.client?.setMeterStreaming(false);
-      }
-      this.broadcastHealth();
-    }
+    this.syncConsoleMeterStreaming();
+    this.broadcastHealth();
   }
 
   private startMeterBroadcastLoop(): void {
@@ -1001,38 +1109,141 @@ export class WingBridgeServer {
     this.meterBroadcastTimer = setInterval(() => {
       if (this.meterSubscribers.size === 0) return;
 
-      const consoles: LiveConsoleMeters[] = [];
-      for (const rt of this.runtimes.values()) {
-        if (!rt.client || !rt.client.isConnected) continue;
-        const snap = rt.client.getMeterSnapshot({ windowMs: 250 });
-        if (snap.readings.length === 0) continue;
-        consoles.push({
-          consoleNodeId: rt.binding.consoleNodeId,
-          timestamp: snap.timestamp,
-          windowMs: snap.windowMs,
-          sampleCount: snap.sampleCount,
-          readings: snap.readings,
-        });
-      }
-
-      if (consoles.length === 0) return;
-      const payload = JSON.stringify({
-        type: 'meters',
-        consoles,
-      } satisfies BridgeServerMessage);
+      const operatorClients: WsClient[] = [];
+      const musicianClients: WsClient[] = [];
+      let removedClosed = false;
 
       for (const [id, client] of Array.from(this.meterSubscribers.entries())) {
         if (!client.isOpen()) {
-          this.removeMeterSubscriber(id);
+          this.meterSubscribers.delete(id);
+          removedClosed = true;
           continue;
         }
-        client.sendText(payload);
+        const session = this.clientSessions.get(id);
+        if (session?.profile === 'mix') {
+          musicianClients.push(client);
+        } else {
+          operatorClients.push(client);
+        }
+      }
+
+      if (removedClosed) {
+        this.syncConsoleMeterStreaming();
+        this.broadcastHealth();
+      }
+
+      if (operatorClients.length === 0 && musicianClients.length === 0) return;
+
+      const monitorRuntime = this.resolveMonitorConsoleRuntime();
+      let monitorOperatorMeters: LiveConsoleMeters | undefined;
+
+      if (operatorClients.length > 0) {
+        const consoles: LiveConsoleMeters[] = [];
+        for (const rt of this.runtimes.values()) {
+          if (!rt.client || !rt.client.isConnected) continue;
+          const snap = rt.client.getMeterSnapshot({ windowMs: 250 });
+          if (snap.readings.length === 0) continue;
+          const entry: LiveConsoleMeters = {
+            consoleNodeId: rt.binding.consoleNodeId,
+            timestamp: snap.timestamp,
+            windowMs: snap.windowMs,
+            sampleCount: snap.sampleCount,
+            readings: snap.readings,
+          };
+          consoles.push(entry);
+          if (rt === monitorRuntime) {
+            monitorOperatorMeters = entry;
+          }
+        }
+
+        if (consoles.length > 0) {
+          const operatorPayload = JSON.stringify({
+            type: 'meters',
+            consoles,
+          } satisfies BridgeServerMessage);
+
+          for (const client of operatorClients) {
+            client.sendText(operatorPayload);
+          }
+        }
+      }
+
+      if (musicianClients.length > 0 && monitorRuntime?.client && monitorRuntime.client.isConnected) {
+        let timestamp: string;
+        let readings: MixMeterReading[];
+
+        if (monitorOperatorMeters) {
+          timestamp = monitorOperatorMeters.timestamp;
+          readings = [];
+          for (const r of monitorOperatorMeters.readings) {
+            if (r.kind === 'ch' || r.kind === 'aux') {
+              readings.push({
+                kind: r.kind,
+                index: r.index,
+                preFaderDb: r.preFaderDb,
+              });
+            }
+          }
+        } else {
+          const trimmed = monitorRuntime.client.getPreFaderInputMeters({ windowMs: 250 });
+          timestamp = trimmed.timestamp;
+          readings = trimmed.readings;
+        }
+
+        if (readings.length > 0) {
+          const musicianPayload = JSON.stringify({
+            type: 'mix_meters',
+            consoleNodeId: monitorRuntime.binding.consoleNodeId,
+            timestamp,
+            readings,
+          } satisfies BridgeServerMessage);
+
+          for (const client of musicianClients) {
+            client.sendText(musicianPayload);
+          }
+        }
       }
     }, this.meterBroadcastIntervalMs);
     this.meterBroadcastTimer.unref?.();
   }
 
   private handleWsConnect(client: WsClient): void {
+    const { profile, selectedBusIndex } = parseWsClientHandshake(client.searchParams);
+    this.clientSessions.set(client.id, {
+      client,
+      profile,
+      selectedBusIndex,
+    });
+
+    if (profile === 'mix') {
+      const catRes = this.musicianService.getCatalog();
+      if (catRes.ok) {
+        this.sendToClient(client, {
+          type: 'mix_catalog',
+          catalog: catRes.catalog,
+        });
+        if (selectedBusIndex !== null) {
+          const busRes = this.musicianService.getBusState(selectedBusIndex);
+          if (busRes.ok) {
+            this.sendToClient(client, {
+              type: 'mix_bus_state',
+              busIndex: selectedBusIndex,
+              snapshot: busRes.snapshot,
+              history: busRes.history,
+            });
+          }
+        }
+      } else {
+        this.sendToClient(client, {
+          type: 'error',
+          code: catRes.code,
+          message: catRes.error,
+        });
+      }
+      this.broadcastHealth();
+      return;
+    }
+
     const auditEntries = this.auditLog.getRecent(60);
     const hello: BridgeServerMessage = {
       type: 'hello',
@@ -1041,7 +1252,7 @@ export class WingBridgeServer {
       session: this.pinAuth.getSessionStatus(client.id),
       auditEntries,
     };
-    client.sendJson(hello);
+    this.sendToClient(client, hello);
     this.broadcastHealth();
   }
 
@@ -1050,17 +1261,27 @@ export class WingBridgeServer {
     try {
       msg = JSON.parse(rawText) as BridgeClientMessage;
     } catch {
-      client.sendJson({
+      this.sendToClient(client, {
         type: 'error',
         code: 'INVALID_JSON',
         message: 'WebSocket payload must be valid JSON.',
-      } satisfies BridgeServerMessage);
+      });
+      return;
+    }
+
+    const session = this.clientSessions.get(client.id);
+    if (session?.profile === 'mix' && !MUSICIAN_ALLOWED_CLIENT_MESSAGE_TYPES.has(msg.type)) {
+      this.sendToClient(client, {
+        type: 'error',
+        code: 'MUSICIAN_OP_FORBIDDEN',
+        message: 'This command is not permitted on a musician /mix connection.',
+      });
       return;
     }
 
     switch (msg.type) {
       case 'ping':
-        client.sendJson({ type: 'pong', ts: msg.ts } satisfies BridgeServerMessage);
+        this.sendToClient(client, { type: 'pong', ts: msg.ts });
         break;
 
       case 'discover':
@@ -1089,38 +1310,41 @@ export class WingBridgeServer {
       case 'mix_get_catalog': {
         const res = this.musicianService.getCatalog();
         if (!res.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: res.code,
             message: res.error,
-          } satisfies BridgeServerMessage);
+          });
           return;
         }
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'mix_catalog',
           requestId: msg.requestId,
           catalog: res.catalog,
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'mix_get_bus': {
+        if (session?.profile === 'mix' && isValidBusIndex(msg.busIndex)) {
+          session.selectedBusIndex = msg.busIndex;
+        }
         const res = this.musicianService.getBusState(msg.busIndex);
         if (!res.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: res.code,
             message: res.error,
-          } satisfies BridgeServerMessage);
+          });
           return;
         }
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'mix_bus_state',
           requestId: msg.requestId,
           busIndex: msg.busIndex,
           snapshot: res.snapshot,
           history: res.history,
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
@@ -1139,7 +1363,7 @@ export class WingBridgeServer {
           requestText: msg.requestText,
         });
         if (msg.requestId) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'mix_action_result',
             requestId: msg.requestId,
             result: {
@@ -1151,13 +1375,13 @@ export class WingBridgeServer {
               snapshot: res.snapshot,
               history: res.history,
             },
-          } satisfies BridgeServerMessage);
+          });
         } else if (!res.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: res.code ?? 'MIX_WRITE_DENIED',
             message: res.error ?? 'Musician send write rejected.',
-          } satisfies BridgeServerMessage);
+          });
         }
         break;
       }
@@ -1168,7 +1392,7 @@ export class WingBridgeServer {
           path: msg.path,
         });
         if (msg.requestId) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'mix_action_result',
             requestId: msg.requestId,
             result: {
@@ -1179,13 +1403,13 @@ export class WingBridgeServer {
               snapshot: res.snapshot,
               history: res.history,
             },
-          } satisfies BridgeServerMessage);
+          });
         } else if (!res.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: res.code ?? 'MIX_WRITE_DENIED',
             message: res.error ?? 'Musician bus master write rejected.',
-          } satisfies BridgeServerMessage);
+          });
         }
         break;
       }
@@ -1197,7 +1421,7 @@ export class WingBridgeServer {
           stepSizeDb: msg.stepSizeDb,
           origin: msg.origin,
         });
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'mix_action_result',
           requestId: msg.requestId,
           result: {
@@ -1210,13 +1434,13 @@ export class WingBridgeServer {
             snapshot: res.snapshot,
             history: res.history,
           },
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'mix_undo': {
         const res = await this.musicianService.undoBusAction(msg.busIndex, msg.rollbackId);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'mix_action_result',
           requestId: msg.requestId,
           result: {
@@ -1228,13 +1452,13 @@ export class WingBridgeServer {
             snapshot: res.snapshot,
             history: res.history,
           },
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'mix_reset': {
         const res = await this.musicianService.resetBusToSessionStart(msg.busIndex);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'mix_action_result',
           requestId: msg.requestId,
           result: {
@@ -1246,7 +1470,7 @@ export class WingBridgeServer {
             snapshot: res.snapshot,
             history: res.history,
           },
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
@@ -1267,14 +1491,14 @@ export class WingBridgeServer {
       case 'update_layer2_rig': {
         const res = this.store.updateRigFromClient(msg.rig);
         if (!res.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: 'INVALID_RIG',
             message: res.error,
-          } satisfies BridgeServerMessage);
+          });
           return;
         }
-        this.broadcast({
+        this.broadcastToOperators({
           type: 'rig_state',
           rig: res.rig,
           source: 'layer2-edit',
@@ -1285,11 +1509,11 @@ export class WingBridgeServer {
 
       case 'setup_pin': {
         const res = this.pinAuth.setupPin(client.id, msg.newPin, msg.currentPin);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'arm_status',
           session: res.session,
           message: res.ok ? 'Bridge live-control PIN updated and session armed.' : res.error,
-        } satisfies BridgeServerMessage);
+        });
         if (res.ok) {
           this.broadcastHealth();
         }
@@ -1298,21 +1522,21 @@ export class WingBridgeServer {
 
       case 'arm_session': {
         const res = this.pinAuth.arm(client.id, msg.pin);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'arm_status',
           session: res.session,
           message: res.ok ? 'Live console control armed for this browser session.' : res.error,
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'disarm_session': {
-        const session = this.pinAuth.disarm(client.id);
-        client.sendJson({
+        const armSession = this.pinAuth.disarm(client.id);
+        this.sendToClient(client, {
           type: 'arm_status',
-          session,
+          session: armSession,
           message: 'Session returned to Read-Only mode.',
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
@@ -1320,20 +1544,20 @@ export class WingBridgeServer {
         // Optional inline PIN arming when escalating from an unarmed booth UI session
         if (msg.pin && !this.pinAuth.isArmed(client.id)) {
           const armRes = this.pinAuth.arm(client.id, msg.pin);
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'arm_status',
             session: armRes.session,
             message: armRes.ok ? 'Session PIN-armed.' : armRes.error,
-          } satisfies BridgeServerMessage);
+          });
           if (!armRes.ok) {
             if (msg.requestId) {
-              client.sendJson({
+              this.sendToClient(client, {
                 type: 'mode_result',
                 requestId: msg.requestId,
                 ok: false,
                 error: armRes.error,
                 controlMode: this.writeService.getControlModeInfo(),
-              } satisfies BridgeServerMessage);
+              });
             }
             return;
           }
@@ -1348,34 +1572,34 @@ export class WingBridgeServer {
           this.pinAuth.touch(client.id);
         }
         if (msg.requestId) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'mode_result',
             requestId: msg.requestId,
             ok: modeRes.ok,
             error: modeRes.error,
             controlMode: modeRes.controlMode,
-          } satisfies BridgeServerMessage);
+          });
         } else if (!modeRes.ok) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: 'MODE_CHANGE_DENIED',
             message: modeRes.error ?? 'Control mode change denied.',
-          } satisfies BridgeServerMessage);
+          });
         }
         break;
       }
 
       case 'get_audit_history': {
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'audit_history',
           entries: this.auditLog.getRecent(msg.limit ?? 60),
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'undo_audit': {
         const res = await this.executeRollback(client.id, msg.rollbackId, msg.reason);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'undo_result',
           requestId: msg.requestId,
           ok: res.ok,
@@ -1384,11 +1608,11 @@ export class WingBridgeServer {
           revertedRollbackId: msg.rollbackId,
           restoredWrites: res.restoredWrites,
           auditEntry: res.auditEntry,
-        } satisfies BridgeServerMessage);
-        client.sendJson({
+        });
+        this.sendToClient(client, {
           type: 'arm_status',
           session: this.pinAuth.getSessionStatus(client.id),
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
@@ -1398,11 +1622,11 @@ export class WingBridgeServer {
           msg.headampOwnerConsoleId,
           msg.expectedValues,
         );
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'push_preview',
           requestId: msg.requestId,
           preview,
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
@@ -1414,7 +1638,7 @@ export class WingBridgeServer {
           msg.headampOwnerConsoleId,
           msg.expectedValues,
         );
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'push_result',
           requestId: msg.requestId,
           ok: res.ok,
@@ -1422,47 +1646,47 @@ export class WingBridgeServer {
           pushedConsoleIds: res.pushedConsoleIds,
           totalWrites: res.totalWrites,
           rollback: res.rollback,
-        } satisfies BridgeServerMessage);
-        client.sendJson({
+        });
+        this.sendToClient(client, {
           type: 'arm_status',
           session: this.pinAuth.getSessionStatus(client.id),
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'rollback_push': {
         const res = await this.executeRollback(client.id, msg.rollbackId);
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'rollback_result',
           requestId: msg.requestId,
           ok: res.ok,
           error: res.error,
           rollbackId: msg.rollbackId,
           restoredWrites: res.restoredWrites,
-        } satisfies BridgeServerMessage);
-        client.sendJson({
+        });
+        this.sendToClient(client, {
           type: 'arm_status',
           session: this.pinAuth.getSessionStatus(client.id),
-        } satisfies BridgeServerMessage);
+        });
         break;
       }
 
       case 'sim_mutate': {
         if (this.mode !== 'simulator') {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: 'READ_ONLY_ENFORCED',
             message: 'sim_mutate is only available in --sim simulator mode.',
-          } satisfies BridgeServerMessage);
+          });
           return;
         }
         const sim = this.simulatorsByNodeId.get(msg.consoleNodeId);
         if (!sim) {
-          client.sendJson({
+          this.sendToClient(client, {
             type: 'error',
             code: 'SIM_NOT_FOUND',
             message: `No simulator running for consoleNodeId "${msg.consoleNodeId}".`,
-          } satisfies BridgeServerMessage);
+          });
           return;
         }
         sim.mutatePath(msg.path, msg.value);
@@ -1470,24 +1694,130 @@ export class WingBridgeServer {
       }
 
       default:
-        client.sendJson({
+        this.sendToClient(client, {
           type: 'error',
           code: 'UNSUPPORTED_OP',
           message: 'Unsupported bridge client command.',
-        } satisfies BridgeServerMessage);
+        });
         break;
     }
   }
 
-  private broadcast(message: BridgeServerMessage): void {
-    this.wsServer.broadcastJson(message);
+  private sendToClient(client: WsClient, message: BridgeServerMessage): void {
+    if (!client.isOpen()) return;
+    const session = this.clientSessions.get(client.id);
+    if (session?.profile === 'mix') {
+      if (!MUSICIAN_ALLOWED_SERVER_MESSAGE_TYPES.has(message.type)) {
+        return;
+      }
+      if (message.type === 'mix_bus_updated' && session.selectedBusIndex !== message.busIndex) {
+        return;
+      }
+    }
+    client.sendJson(message);
+  }
+
+  private getOpenOperatorClients(): WsClient[] {
+    const out: WsClient[] = [];
+    for (const session of this.clientSessions.values()) {
+      if (session.profile === 'operator' && session.client.isOpen()) {
+        out.push(session.client);
+      }
+    }
+    return out;
+  }
+
+  private broadcastToOperators(message: BridgeServerMessage): void {
+    const recipients = this.getOpenOperatorClients();
+    if (recipients.length === 0) return;
+    const text = JSON.stringify(message);
+    for (const client of recipients) {
+      client.sendText(text);
+    }
+  }
+
+  private broadcastBusUpdate(
+    busIndex: number,
+    snapshot: MixBusSnapshot,
+    historyEntry?: MixHistoryEntry,
+  ): void {
+    const recipients: WsClient[] = [];
+    for (const session of this.clientSessions.values()) {
+      if (!session.client.isOpen()) continue;
+      if (session.profile === 'operator' || session.selectedBusIndex === busIndex) {
+        recipients.push(session.client);
+      }
+    }
+    if (recipients.length === 0) return;
+    const text = JSON.stringify({
+      type: 'mix_bus_updated',
+      busIndex,
+      snapshot,
+      ...(historyEntry ? { historyEntry } : {}),
+    } satisfies BridgeServerMessage);
+    for (const client of recipients) {
+      client.sendText(text);
+    }
+  }
+
+  private broadcastMusicianMonitorSync(includeBusSnapshots: boolean): void {
+    const musicians: WsClientSession[] = [];
+    for (const session of this.clientSessions.values()) {
+      if (session.profile === 'mix' && session.client.isOpen()) {
+        musicians.push(session);
+      }
+    }
+    if (musicians.length === 0) return;
+
+    const catRes = this.musicianService.getCatalog();
+    if (!catRes.ok) return;
+
+    const catalogText = JSON.stringify({
+      type: 'mix_catalog',
+      catalog: catRes.catalog,
+    } satisfies BridgeServerMessage);
+    for (const m of musicians) {
+      m.client.sendText(catalogText);
+    }
+
+    if (!includeBusSnapshots) return;
+
+    const byBus = new Map<number, WsClient[]>();
+    for (const m of musicians) {
+      if (m.selectedBusIndex === null) continue;
+      let group = byBus.get(m.selectedBusIndex);
+      if (!group) {
+        group = [];
+        byBus.set(m.selectedBusIndex, group);
+      }
+      group.push(m.client);
+    }
+
+    for (const [busIndex, clients] of byBus.entries()) {
+      const busRes = this.musicianService.getBusState(busIndex);
+      if (!busRes.ok) continue;
+      const busText = JSON.stringify({
+        type: 'mix_bus_state',
+        busIndex,
+        snapshot: busRes.snapshot,
+        history: busRes.history,
+      } satisfies BridgeServerMessage);
+      for (const client of clients) {
+        client.sendText(busText);
+      }
+    }
   }
 
   private broadcastHealth(): void {
-    this.wsServer.broadcastJson({
+    const recipients = this.getOpenOperatorClients();
+    if (recipients.length === 0) return;
+    const text = JSON.stringify({
       type: 'health',
       health: this.getHealth(),
     } satisfies BridgeServerMessage);
+    for (const client of recipients) {
+      client.sendText(text);
+    }
   }
 
   private sendJsonResponse(res: http.ServerResponse, status: number, payload: unknown): void {

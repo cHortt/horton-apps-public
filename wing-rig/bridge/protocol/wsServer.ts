@@ -8,6 +8,8 @@ const MAX_FRAME_BYTES = 8 * 1024 * 1024; // 8 MB safety ceiling for full RigDocu
 export interface WsClient {
   id: string;
   remoteAddress: string;
+  requestUrl: string;
+  searchParams: URLSearchParams;
   sendText: (text: string) => void;
   sendJson: (payload: unknown) => void;
   close: (code?: number, reason?: string) => void;
@@ -84,7 +86,9 @@ export class MinimalWsServer {
 
   attach(server: http.Server): void {
     server.on('upgrade', (req, socket, head) => {
-      const urlPath = (req.url ?? '').split('?')[0];
+      const rawUrl = req.url ?? '';
+      const queryIdx = rawUrl.indexOf('?');
+      const urlPath = queryIdx >= 0 ? rawUrl.slice(0, queryIdx) : rawUrl;
       if (urlPath !== this.path) {
         socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
         socket.destroy();
@@ -114,11 +118,24 @@ export class MinimalWsServer {
         ].join('\r\n'),
       );
 
-      this.registerSocket(socket, req.socket.remoteAddress ?? 'unknown', head);
+      const searchParams = new URLSearchParams(queryIdx >= 0 ? rawUrl.slice(queryIdx + 1) : '');
+      this.registerSocket(
+        socket,
+        req.socket.remoteAddress ?? 'unknown',
+        rawUrl,
+        searchParams,
+        head,
+      );
     });
   }
 
-  private registerSocket(socket: Duplex, remoteAddress: string, initialHead: Buffer): void {
+  private registerSocket(
+    socket: Duplex,
+    remoteAddress: string,
+    requestUrl: string,
+    searchParams: URLSearchParams,
+    initialHead: Buffer,
+  ): void {
     let open = true;
     let buffer: Buffer = initialHead.length > 0 ? Buffer.from(initialHead) : Buffer.alloc(0);
     let fragmentedChunks: Buffer[] = [];
@@ -127,6 +144,8 @@ export class MinimalWsServer {
     const client: WsClient = {
       id: `ws-${this.nextId++}`,
       remoteAddress,
+      requestUrl,
+      searchParams,
       isOpen: () => open && !socket.destroyed,
       sendText: (text: string) => {
         if (!open || socket.destroyed) return;
