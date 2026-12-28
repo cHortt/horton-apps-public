@@ -4,7 +4,29 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BridgeServerMessage } from '../src/schema/live';
-import type { MixActionResponse, MixBusSnapshot, MixCatalog, MixHistoryEntry } from '../src/mix/types';
+import { MixChatOrchestrator } from '../src/mix/chatCommands';
+import type { CustomGroupsByBus } from '../src/mix/customGroups';
+import { inferMeSourceIds } from '../src/mix/demoData';
+import { MIX_EAR_SAFETY_MAX_DB, MIX_MAX_REQUEST_DELTA_DB } from '../src/mix/sandbox';
+import type {
+  MixActionResponse,
+  MixBusSnapshot,
+  MixCatalog,
+  MixHistoryEntry,
+  MixOrigin,
+  MixPreferences,
+} from '../src/mix/types';
+
+function makeTestMixPrefs(selectedBusIndex: number): MixPreferences {
+  return {
+    selectedBusIndex,
+    meMappingByBus: {},
+    quickStepDb: 2,
+    autoSendDictation: false,
+    hideUnusedChannels: false,
+    demoModeOverride: 'off',
+  };
+}
 import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from '../src/mix/wsProtocol';
 import { MockWingServer } from './simulator/mockWingServer';
 import { SIMULATOR_DEV_BEARER } from './security/agentAuth';
@@ -1179,6 +1201,442 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
 
     await musicianWs.close();
     await operatorWs.close();
+  });
+
+  it('runs phone-local /mix chat commands with zero bridge writes and applies custom-group mix adjustments via legacy-compatible mix_chat under service-lock with per-bus/FOH isolation and Undo', async () => {
+    const dataDir = makeTmpDir();
+    const { port, ws: operatorWs } = await startDualConsoleBridge({ readOnly: false, dataDir });
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Put bridge into service-lock (must allow musician monitor bus adjustments)
+    const lockRes = await fetch(`${baseUrl}/api/v1/mode`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SIMULATOR_DEV_BEARER}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ mode: 'service-lock', reason: 'Live event active' }),
+    });
+    expect(lockRes.status).toBe(200);
+
+    const bus3Ws = await openTestWs(buildMixBridgeWsUrl(`ws://127.0.0.1:${port}/ws`, 3));
+    const bus5Ws = await openTestWs(buildMixBridgeWsUrl(`ws://127.0.0.1:${port}/ws`, 5));
+
+    const catMsg = await bus3Ws.waitFor((m) => m.type === 'mix_catalog');
+    expect(catMsg.type).toBe('mix_catalog');
+    if (catMsg.type !== 'mix_catalog') throw new Error('expected mix_catalog');
+    const catalog = catMsg.catalog;
+
+    const bus3StateMsg = await bus3Ws.waitFor(
+      (m) => m.type === 'mix_bus_state' && m.busIndex === 3,
+    );
+    expect(bus3StateMsg.type).toBe('mix_bus_state');
+    await bus5Ws.waitFor((m) => m.type === 'mix_bus_state' && m.busIndex === 5);
+
+    const readBusSnap = async (b: number): Promise<MixBusSnapshot> => {
+      const r = await fetch(`${baseUrl}/api/mix/bus/${b}`);
+      const body = (await r.json()) as { ok: boolean; snapshot: MixBusSnapshot };
+      expect(body.ok).toBe(true);
+      return body.snapshot;
+    };
+
+    const readFohCh1Bus3 = () => {
+      const fohNode = bridge!.store.getRig().nodes.find((n) => n.id === 'foh-wing');
+      const ch1 =
+        fohNode && fohNode.kind === 'console'
+          ? fohNode.channelStrips?.find((s) => s.kind === 'ch' && s.index === 1)
+          : undefined;
+      return ch1?.busSends.find((b) => b.busIndex === 3)?.levelDb;
+    };
+
+    const fohBefore = readFohCh1Bus3();
+    const bus5Before = await readBusSnap(5);
+    const bus3Initial = await readBusSnap(3);
+
+    // Wire MixChatOrchestrator to Bus 3's live WebSocket and capture every outbound WS payload
+    const orchestrator = new MixChatOrchestrator();
+    let prefs: MixPreferences = makeTestMixPrefs(3);
+    let groupsByBus: CustomGroupsByBus = {};
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    let reqCounter = 1;
+
+    const sendWsRpc = async (payload: Record<string, unknown>): Promise<MixActionResponse> => {
+      const requestId = `sim-chat-${reqCounter++}`;
+      const full = { ...payload, requestId };
+      sentPayloads.push(full);
+      bus3Ws.ws.send(JSON.stringify(full));
+      const reply = await bus3Ws.waitFor(
+        (m) => m.type === 'mix_action_result' && m.requestId === requestId,
+        5000,
+      );
+      if (reply.type !== 'mix_action_result') throw new Error('expected mix_action_result');
+      return reply.result;
+    };
+
+    const makeCtx = () => {
+      const busInfo = catalog.buses.find((b) => b.busIndex === 3);
+      return {
+        busIndex: 3,
+        sources: catalog.sources,
+        prefs,
+        groupsByBus,
+        inferredMeSourceIds: inferMeSourceIds(busInfo?.name ?? '', catalog.sources),
+        setPrefs: (next: MixPreferences) => {
+          prefs = next;
+        },
+        setGroupsByBus: (next: CustomGroupsByBus) => {
+          groupsByBus = next;
+        },
+        sendMixChat: async (params: {
+          busIndex: number;
+          text: string;
+          meSourceIds: string[];
+          stepSizeDb: number;
+          origin: MixOrigin;
+        }) => {
+          // Enforce older-bridge compatibility: only standard legacy mix_chat fields sent
+          return sendWsRpc({
+            type: 'mix_chat',
+            busIndex: params.busIndex,
+            text: params.text,
+            meSourceIds: params.meSourceIds,
+            stepSizeDb: params.stepSizeDb,
+            origin: params.origin,
+          });
+        },
+        undoConsole: async (busIndex: number, rollbackId: string) =>
+          sendWsRpc({
+            type: 'mix_undo',
+            busIndex,
+            rollbackId,
+          }),
+      };
+    };
+
+    const auditCountBefore = bridge!.auditLog.getRecentForBus(3, 50).length;
+
+    // 1. Phone-local app-setting commands + Undos must produce ZERO WS traffic and ZERO bridge audit entries
+    const setMe = await orchestrator.executePrompt('set me to Piano and Bass', 'chat', makeCtx());
+    expect(setMe.kind).toBe('local_message');
+    expect(prefs.meMappingByBus[3]).toEqual(['ch:11', 'ch:6']);
+
+    const createDrums = await orchestrator.executePrompt(
+      'create a group for the drums',
+      'chat',
+      makeCtx(),
+    );
+    expect(createDrums.kind).toBe('local_message');
+    // SHC-Monitor.snap drums matching existing SOURCE_ALIAS_RULES: ch:1 Kick, ch:2 Snare (excludes ch:37 Drums TB & unused channels)
+    expect(groupsByBus[3]?.find((g) => g.name === 'Drums')?.sourceIds).toEqual([
+      'ch:1',
+      'ch:2',
+    ]);
+
+    const addPerc = await orchestrator.executePrompt('add Perc to Drums', 'chat', makeCtx());
+    expect(addPerc.kind).toBe('local_message');
+    expect(groupsByBus[3]?.[0].sourceIds).toEqual(['ch:1', 'ch:2', 'ch:5']);
+
+    const remPerc = await orchestrator.executePrompt('remove Perc from Drums', 'chat', makeCtx());
+    expect(remPerc.kind).toBe('local_message');
+    expect(groupsByBus[3]?.[0].sourceIds).toEqual(['ch:1', 'ch:2']);
+
+    const renameRes = await orchestrator.executePrompt('rename Drums to Rhythm', 'chat', makeCtx());
+    expect(renameRes.kind).toBe('local_message');
+    expect(groupsByBus[3]?.[0].name).toBe('Rhythm');
+    if (renameRes.kind === 'local_message' && renameRes.message.rollbackId) {
+      const undoRename = await orchestrator.executeUndo(renameRes.message.rollbackId, makeCtx());
+      expect(undoRename.kind).toBe('local_undone');
+      expect(groupsByBus[3]?.[0].name).toBe('Drums');
+    }
+
+    const delRes = await orchestrator.executePrompt('delete the Drums group', 'chat', makeCtx());
+    expect(delRes.kind).toBe('local_message');
+    expect(groupsByBus[3]).toBeUndefined();
+    if (delRes.kind === 'local_message' && delRes.message.rollbackId) {
+      const undoDel = await orchestrator.executeUndo(delRes.message.rollbackId, makeCtx());
+      expect(undoDel.kind).toBe('local_undone');
+      expect(groupsByBus[3]?.[0].name).toBe('Drums');
+    }
+
+    await orchestrator.executePrompt(
+      'create a group called "Bass and Click" with Bass and Click',
+      'chat',
+      makeCtx(),
+    );
+    await orchestrator.executePrompt(
+      'create a group named "Band 2" with Piano and Synth',
+      'chat',
+      makeCtx(),
+    );
+
+    // Zero WS frames sent, zero bridge audit entries written, zero console parameter writes
+    expect(sentPayloads).toHaveLength(0);
+    expect(bridge!.auditLog.getRecentForBus(3, 50)).toHaveLength(auditCountBefore);
+    expect((await readBusSnap(3)).sends).toEqual(bus3Initial.sends);
+
+    // 2. Subsequent "more me" immediately uses the phone-local Me mapping (Piano ch:11 & Bass ch:6)
+    const piano0 = bus3Initial.sends['ch:11'].levelDb;
+    const bass0 = bus3Initial.sends['ch:6'].levelDb;
+    const moreMe = await orchestrator.executePrompt('more me', 'chat', makeCtx());
+    expect(moreMe.kind).toBe('console_response');
+    const afterMoreMe = await readBusSnap(3);
+    expect(afterMoreMe.sends['ch:11'].levelDb).toBeGreaterThan(piano0);
+    expect(afterMoreMe.sends['ch:6'].levelDb).toBeGreaterThan(bass0);
+
+    // 3. Adjust custom group "Drums" by name ("less Drums") -> single legacy mix_chat, single Undo
+    const kick0 = afterMoreMe.sends['ch:1'].levelDb;
+    const snare0 = afterMoreMe.sends['ch:2'].levelDb;
+
+    // Ensure non-infinity starting levels so deltas are observable
+    await orchestrator.executePrompt('set Drums to -6 dB', 'chat', makeCtx());
+    const afterSetDrums = await readBusSnap(3);
+    expect(afterSetDrums.sends['ch:1'].levelDb).toBeLessThanOrEqual(MIX_EAR_SAFETY_MAX_DB);
+    expect(afterSetDrums.sends['ch:2'].levelDb).toBeLessThanOrEqual(MIX_EAR_SAFETY_MAX_DB);
+
+    // Confirm legacy older-bridge compatibility on the sent WS payload
+    const lastSent = sentPayloads[sentPayloads.length - 1];
+    expect(Object.keys(lastSent).sort()).toEqual([
+      'busIndex',
+      'meSourceIds',
+      'origin',
+      'requestId',
+      'stepSizeDb',
+      'text',
+      'type',
+    ]);
+    expect(lastSent.text).toBe('set ch 1 to -6 dB, set ch 2 to -6 dB');
+
+    const preLessDrums = await readBusSnap(3);
+    const lessDrums = await orchestrator.executePrompt('less Drums', 'chat', makeCtx());
+    expect(lessDrums.kind).toBe('console_response');
+    if (lessDrums.kind !== 'console_response') throw new Error('expected console_response');
+    expect(lessDrums.response.ok).toBe(true);
+    expect(lessDrums.response.historyEntry?.rollbackId).toBeTruthy();
+
+    const postLessDrums = await readBusSnap(3);
+    expect(postLessDrums.sends['ch:1'].levelDb).toBeCloseTo(
+      preLessDrums.sends['ch:1'].levelDb - 2,
+      1,
+    );
+    expect(postLessDrums.sends['ch:2'].levelDb).toBeCloseTo(
+      preLessDrums.sends['ch:2'].levelDb - 2,
+      1,
+    );
+
+    // Inline Undo of group adjustment restores all members in one call
+    const undoLessDrums = await orchestrator.executeUndo(
+      lessDrums.response.historyEntry!.rollbackId,
+      makeCtx(),
+    );
+    expect(undoLessDrums.kind).toBe('console_undo_response');
+    const postUndoDrums = await readBusSnap(3);
+    expect(postUndoDrums.sends['ch:1'].levelDb).toBeCloseTo(preLessDrums.sends['ch:1'].levelDb, 1);
+    expect(postUndoDrums.sends['ch:2'].levelDb).toBeCloseTo(preLessDrums.sends['ch:2'].levelDb, 1);
+
+    // 4. Mute/unmute, compound ("less Drums and more Piano"), names with "and"/numbers, and ±6 dB cap
+    await orchestrator.executePrompt('mute Drums', 'chat', makeCtx());
+    expect((await readBusSnap(3)).sends['ch:1'].on).toBe(false);
+    expect((await readBusSnap(3)).sends['ch:2'].on).toBe(false);
+
+    await orchestrator.executePrompt('unmute the Drums group', 'chat', makeCtx());
+    expect((await readBusSnap(3)).sends['ch:1'].on).toBe(true);
+
+    const preCap = await readBusSnap(3);
+    const capRes = await orchestrator.executePrompt('Drums +12 dB', 'chat', makeCtx());
+    expect(capRes.kind).toBe('console_response');
+    const postCap = await readBusSnap(3);
+    expect(postCap.sends['ch:1'].levelDb - preCap.sends['ch:1'].levelDb).toBeLessThanOrEqual(
+      MIX_MAX_REQUEST_DELTA_DB + 0.1,
+    );
+    expect(postCap.sends['ch:1'].levelDb).toBeLessThanOrEqual(MIX_EAR_SAFETY_MAX_DB);
+
+    const preCompound = await readBusSnap(3);
+    const compoundRes = await orchestrator.executePrompt(
+      'less Bass and Click and more Band 2',
+      'chat',
+      makeCtx(),
+    );
+    expect(compoundRes.kind).toBe('console_response');
+    const postCompound = await readBusSnap(3);
+    expect(postCompound.sends['ch:6'].levelDb).toBeCloseTo(
+      preCompound.sends['ch:6'].levelDb - 2,
+      1,
+    );
+
+    // 5. Typed "undo" right after a local setting change undoes the local setting (0 WS calls),
+    //    then a second typed "undo" reverts the earlier console mix change!
+    const wsCountBeforeLocal = sentPayloads.length;
+    await orchestrator.executePrompt('rename "Band 2" to "Keys Group"', 'chat', makeCtx());
+    expect(groupsByBus[3]?.some((g) => g.name === 'Keys Group')).toBe(true);
+
+    const typedUndoLocal = await orchestrator.executePrompt('undo', 'chat', makeCtx());
+    expect(typedUndoLocal.kind).toBe('local_undone');
+    expect(groupsByBus[3]?.some((g) => g.name === 'Band 2')).toBe(true);
+    expect(sentPayloads).toHaveLength(wsCountBeforeLocal);
+
+    const typedUndoConsole = await orchestrator.executePrompt('undo', 'chat', makeCtx());
+    expect(typedUndoConsole.kind).toBe('console_response');
+    expect((await readBusSnap(3)).sends['ch:6'].levelDb).toBeCloseTo(
+      preCompound.sends['ch:6'].levelDb,
+      1,
+    );
+
+    // 6. Strict isolation: Bus 5 and FOH never modified; Bus 5 WS never received Bus 3 updates or group data
+    expect((await readBusSnap(5)).sends).toEqual(bus5Before.sends);
+    expect(readFohCh1Bus3()).toBe(fohBefore);
+    bus5Ws.ws.send(JSON.stringify({ type: 'ping', ts: 777 }));
+    await bus5Ws.waitFor((m) => m.type === 'pong' && m.ts === 777);
+    expect(
+      bus5Ws.messages.filter((m) => m.type === 'mix_bus_updated' && m.busIndex === 3),
+    ).toHaveLength(0);
+    expect(JSON.stringify(bus5Ws.messages)).not.toContain('Bass and Click');
+    // Keep unused variables checked
+    expect(typeof kick0).toBe('number');
+    expect(typeof snare0).toBe('number');
+
+    await bus3Ws.close();
+    await bus5Ws.close();
+    await operatorWs.close();
+  });
+
+  it('blocks custom-group console adjustments under hard --read-only and $syscfg.tcplock while phone-local settings still succeed without writing', async () => {
+    // Part A: hard --read-only lock
+    const dataDirRo = makeTmpDir();
+    const { port: roPort, ws: roOpWs } = await startDualConsoleBridge({
+      readOnly: true,
+      dataDir: dataDirRo,
+    });
+    const roBusWs = await openTestWs(buildMixBridgeWsUrl(`ws://127.0.0.1:${roPort}/ws`, 3));
+    const roCatMsg = await roBusWs.waitFor((m) => m.type === 'mix_catalog');
+    if (roCatMsg.type !== 'mix_catalog') throw new Error('expected mix_catalog');
+    const roCatalog = roCatMsg.catalog;
+
+    const roOrch = new MixChatOrchestrator();
+    let roPrefs: MixPreferences = makeTestMixPrefs(3);
+    let roGroups: CustomGroupsByBus = {};
+    let roWsCalls = 0;
+
+    const makeRoCtx = () => ({
+      busIndex: 3,
+      sources: roCatalog.sources,
+      prefs: roPrefs,
+      groupsByBus: roGroups,
+      inferredMeSourceIds: [],
+      setPrefs: (n: MixPreferences) => {
+        roPrefs = n;
+      },
+      setGroupsByBus: (n: CustomGroupsByBus) => {
+        roGroups = n;
+      },
+      sendMixChat: async (params: {
+        busIndex: number;
+        text: string;
+        meSourceIds: string[];
+        stepSizeDb: number;
+        origin: MixOrigin;
+      }) => {
+        roWsCalls += 1;
+        const requestId = `ro-chat-${roWsCalls}`;
+        roBusWs.ws.send(JSON.stringify({ type: 'mix_chat', requestId, ...params }));
+        const reply = await roBusWs.waitFor(
+          (m) => m.type === 'mix_action_result' && m.requestId === requestId,
+        );
+        if (reply.type !== 'mix_action_result') throw new Error('expected mix_action_result');
+        return reply.result;
+      },
+      undoConsole: async () => ({ ok: false, busIndex: 3, code: 'UNEXPECTED' }),
+    });
+
+    // Local app settings succeed with zero WS traffic even under --read-only
+    const localCreate = await roOrch.executePrompt('create a group for the drums', 'chat', makeRoCtx());
+    expect(localCreate.kind).toBe('local_message');
+    expect(roGroups[3]?.[0].name).toBe('Drums');
+    expect(roWsCalls).toBe(0);
+
+    // Group level adjustment goes to bridge and is rejected by --read-only
+    const blockedRo = await roOrch.executePrompt('less Drums', 'chat', makeRoCtx());
+    expect(blockedRo.kind).toBe('console_response');
+    if (blockedRo.kind === 'console_response') {
+      expect(blockedRo.response.ok).toBe(false);
+      expect(blockedRo.response.code).toBe('READ_ONLY_ENFORCED');
+    }
+    expect(roWsCalls).toBe(1);
+
+    await roBusWs.close();
+    await roOpWs.close();
+    await bridge!.stop();
+    bridge = null;
+    await stageSim!.stop();
+    stageSim = null;
+    await fohSim!.stop();
+    fohSim = null;
+
+    // Part B: $syscfg.tcplock ON blocks group console adjustments while local settings still work
+    const dataDirLock = makeTmpDir();
+    const { port: lockPort, ws: lockOpWs } = await startDualConsoleBridge({
+      readOnly: false,
+      dataDir: dataDirLock,
+    });
+    stageSim!.setTcpLocked(true);
+    await lockOpWs.waitFor(
+      (m) =>
+        m.type === 'health' &&
+        m.health.consoles.some((c) => c.consoleNodeId === 'stage-wing' && c.tcpLocked === true),
+      4000,
+    );
+
+    const lockBusWs = await openTestWs(buildMixBridgeWsUrl(`ws://127.0.0.1:${lockPort}/ws`, 3));
+    const lockCatMsg = await lockBusWs.waitFor((m) => m.type === 'mix_catalog');
+    if (lockCatMsg.type !== 'mix_catalog') throw new Error('expected mix_catalog');
+
+    const lockOrch = new MixChatOrchestrator();
+    let lockPrefs: MixPreferences = makeTestMixPrefs(3);
+    let lockGroups: CustomGroupsByBus = {};
+    let lockWsCalls = 0;
+
+    const makeLockCtx = () => ({
+      busIndex: 3,
+      sources: lockCatMsg.catalog.sources,
+      prefs: lockPrefs,
+      groupsByBus: lockGroups,
+      inferredMeSourceIds: [],
+      setPrefs: (n: MixPreferences) => {
+        lockPrefs = n;
+      },
+      setGroupsByBus: (n: CustomGroupsByBus) => {
+        lockGroups = n;
+      },
+      sendMixChat: async (params: {
+        busIndex: number;
+        text: string;
+        meSourceIds: string[];
+        stepSizeDb: number;
+        origin: MixOrigin;
+      }) => {
+        lockWsCalls += 1;
+        const requestId = `tcplock-chat-${lockWsCalls}`;
+        lockBusWs.ws.send(JSON.stringify({ type: 'mix_chat', requestId, ...params }));
+        const reply = await lockBusWs.waitFor(
+          (m) => m.type === 'mix_action_result' && m.requestId === requestId,
+        );
+        if (reply.type !== 'mix_action_result') throw new Error('expected mix_action_result');
+        return reply.result;
+      },
+      undoConsole: async () => ({ ok: false, busIndex: 3, code: 'UNEXPECTED' }),
+    });
+
+    await lockOrch.executePrompt('create a group for the drums', 'chat', makeLockCtx());
+    expect(lockWsCalls).toBe(0);
+
+    const blockedLock = await lockOrch.executePrompt('less Drums', 'chat', makeLockCtx());
+    expect(blockedLock.kind).toBe('console_response');
+    if (blockedLock.kind === 'console_response') {
+      expect(blockedLock.response.ok).toBe(false);
+      expect(blockedLock.response.code).toBe('CONSOLE_TCP_LOCKED');
+    }
+
+    await lockBusWs.close();
+    await lockOpWs.close();
   });
 });
 

@@ -369,7 +369,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
                 }
 
                 const hasInlineUndo = Boolean(
-                  msg.rollbackId && msg.changes && msg.changes.length > 0,
+                  msg.rollbackId && (msg.canUndo || (msg.changes && msg.changes.length > 0)),
                 );
                 const isUndone = Boolean(
                   msg.undone || (msg.rollbackId && undoneRollbackIds.has(msg.rollbackId)),

@@ -16,6 +16,7 @@ import {
   writeCustomGroupsByBus,
   type CustomGroupsByBus,
 } from './customGroups';
+import { MixChatOrchestrator } from './chatCommands';
 import {
   clampMusicianFaderLevelDb,
   clampMusicianPan,
@@ -383,6 +384,19 @@ export function useMixSession(): MixSessionController {
     [customGroupsByBus, prefs.selectedBusIndex],
   );
 
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const customGroupsByBusRef = useRef(customGroupsByBus);
+  customGroupsByBusRef.current = customGroupsByBus;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const inferredMeSourceIdsRef = useRef(inferredMeSourceIds);
+  inferredMeSourceIdsRef.current = inferredMeSourceIds;
+  const chatOrchestratorRef = useRef<MixChatOrchestrator | null>(null);
+  if (!chatOrchestratorRef.current) {
+    chatOrchestratorRef.current = new MixChatOrchestrator();
+  }
+
   // Persist preferences under wing-rig:mix:prefs:v1
   useEffect(() => {
     writeMixPreferences(prefs);
@@ -595,7 +609,18 @@ export function useMixSession(): MixSessionController {
             });
             if (msg.historyEntry.revertsRollbackId) {
               const revertedId = msg.historyEntry.revertsRollbackId;
+              chatOrchestratorRef.current?.markConsoleUndone(revertedId);
               setMessages((prev) => markMessageUndoneByRollbackId(prev, revertedId));
+            } else if (
+              msg.historyEntry.rollbackId &&
+              msg.historyEntry.origin !== 'undo' &&
+              msg.historyEntry.origin !== 'fader' &&
+              msg.historyEntry.changes.length > 0
+            ) {
+              chatOrchestratorRef.current?.recordConsoleAction(
+                msg.busIndex,
+                msg.historyEntry.rollbackId,
+              );
             }
           }
         }
@@ -745,6 +770,118 @@ export function useMixSession(): MixSessionController {
     [],
   );
 
+  const sendMixChatToBackend = useCallback(
+    async (params: {
+      busIndex: number;
+      text: string;
+      meSourceIds: string[];
+      stepSizeDb: number;
+      origin: MixOrigin;
+    }): Promise<MixActionResponse> => {
+      if (isDemoMode) {
+        const res = await demoEngineRef.current!.handleChat(params.busIndex, {
+          text: params.text,
+          meSourceIds: params.meSourceIds,
+          stepSizeDb: params.stepSizeDb,
+          origin: params.origin,
+        });
+        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.history) setHistory(res.history);
+        persistDemo();
+        return res;
+      }
+      return sendWsAction((requestId) => ({
+        type: 'mix_chat',
+        requestId,
+        busIndex: params.busIndex,
+        text: params.text,
+        meSourceIds: params.meSourceIds,
+        stepSizeDb: params.stepSizeDb,
+        origin: params.origin,
+      }));
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const undoConsoleOnBackend = useCallback(
+    async (busIndex: number, rollbackId: string): Promise<MixActionResponse> => {
+      if (isDemoMode) {
+        const res = demoEngineRef.current!.undo(busIndex, rollbackId);
+        if (res.snapshot) setSnapshot(res.snapshot);
+        if (res.history) setHistory(res.history);
+        persistDemo();
+        return res;
+      }
+      return sendWsAction((requestId) => ({
+        type: 'mix_undo',
+        requestId,
+        busIndex,
+        rollbackId,
+      }));
+    },
+    [isDemoMode, persistDemo, sendWsAction],
+  );
+
+  const executeChatPrompt = useCallback(
+    async (busIndex: number, promptText: string, origin: MixOrigin) => {
+      setBusy(true);
+      try {
+        const busInfo = catalogRef.current.buses.find((b) => b.busIndex === busIndex);
+        const inferredForBus =
+          busIndex === selectedBusRef.current
+            ? inferredMeSourceIdsRef.current
+            : inferMeSourceIds(busInfo?.name ?? '', catalogRef.current.sources);
+
+        const result = await chatOrchestratorRef.current!.executePrompt(promptText, origin, {
+          busIndex,
+          sources: catalogRef.current.sources,
+          prefs: prefsRef.current,
+          groupsByBus: customGroupsByBusRef.current,
+          inferredMeSourceIds: inferredForBus,
+          setPrefs: (next) => {
+            prefsRef.current = next;
+            setPrefs(next);
+          },
+          setGroupsByBus: (next) => {
+            customGroupsByBusRef.current = next;
+            setCustomGroupsByBus(next);
+          },
+          sendMixChat: sendMixChatToBackend,
+          undoConsole: undoConsoleOnBackend,
+        });
+
+        if (selectedBusRef.current !== busIndex) return;
+
+        if (result.kind === 'local_message') {
+          setMessages((prev) => [...prev, result.message]);
+          return;
+        }
+
+        if (result.kind === 'local_undone') {
+          setMessages((prev) => [
+            ...markMessageUndoneByRollbackId(prev, result.rollbackId),
+            result.message,
+          ]);
+          return;
+        }
+
+        if (result.kind === 'local_undo_error') {
+          setMessages((prev) =>
+            result.code === 'ALREADY_UNDONE'
+              ? markMessageUndoneByRollbackId(prev, result.rollbackId)
+              : [...prev, result.message],
+          );
+          return;
+        }
+
+        appendConsoleReplyFromResponse(busIndex, result.response);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [appendConsoleReplyFromResponse, sendMixChatToBackend, undoConsoleOnBackend],
+  );
+
   const submitChat = useCallback(
     async (rawText: string, origin: MixOrigin = 'chat') => {
       const text = rawText.trim();
@@ -762,43 +899,9 @@ export function useMixSession(): MixSessionController {
         },
       ]);
 
-      setBusy(true);
-      try {
-        let res: MixActionResponse;
-        if (isDemoMode) {
-          res = await demoEngineRef.current!.handleChat(busIndex, {
-            text,
-            meSourceIds: effectiveMeSourceIds,
-            stepSizeDb: prefs.quickStepDb,
-            origin,
-          });
-          if (res.snapshot) setSnapshot(res.snapshot);
-          if (res.history) setHistory(res.history);
-          persistDemo();
-        } else {
-          res = await sendWsAction((requestId) => ({
-            type: 'mix_chat',
-            requestId,
-            busIndex,
-            text,
-            meSourceIds: effectiveMeSourceIds,
-            stepSizeDb: prefs.quickStepDb,
-            origin,
-          }));
-        }
-        appendConsoleReplyFromResponse(busIndex, res);
-      } finally {
-        setBusy(false);
-      }
+      await executeChatPrompt(busIndex, text, origin);
     },
-    [
-      isDemoMode,
-      effectiveMeSourceIds,
-      prefs.quickStepDb,
-      persistDemo,
-      sendWsAction,
-      appendConsoleReplyFromResponse,
-    ],
+    [executeChatPrompt],
   );
 
   const selectClarificationOption = useCallback(
@@ -821,48 +924,14 @@ export function useMixSession(): MixSessionController {
           text: label,
         },
       ]);
-      setBusy(true);
-      try {
-        let res: MixActionResponse;
-        if (isDemoMode) {
-          res = await demoEngineRef.current!.handleChat(busIndex, {
-            text: resolvedPrompt,
-            meSourceIds: effectiveMeSourceIds,
-            stepSizeDb: prefs.quickStepDb,
-            origin: 'chat',
-          });
-          if (res.snapshot) setSnapshot(res.snapshot);
-          if (res.history) setHistory(res.history);
-          persistDemo();
-        } else {
-          res = await sendWsAction((requestId) => ({
-            type: 'mix_chat',
-            requestId,
-            busIndex,
-            text: resolvedPrompt,
-            meSourceIds: effectiveMeSourceIds,
-            stepSizeDb: prefs.quickStepDb,
-            origin: 'chat',
-          }));
-        }
-        appendConsoleReplyFromResponse(busIndex, res);
-      } finally {
-        setBusy(false);
-      }
+      await executeChatPrompt(busIndex, resolvedPrompt, 'chat');
     },
-    [
-      isDemoMode,
-      effectiveMeSourceIds,
-      prefs.quickStepDb,
-      persistDemo,
-      sendWsAction,
-      appendConsoleReplyFromResponse,
-    ],
+    [executeChatPrompt],
   );
 
   const triggerQuickAction = useCallback(
     async (target: 'me' | 'click', direction: 1 | -1) => {
-      const step = prefs.quickStepDb;
+      const step = prefsRef.current.quickStepDb;
       const sign = direction > 0 ? '+' : '-';
       const label =
         target === 'me'
@@ -870,7 +939,7 @@ export function useMixSession(): MixSessionController {
           : `${direction > 0 ? 'More' : 'Less'} Click (${sign}${step} dB)`;
       await submitChat(label, 'quick-action');
     },
-    [prefs.quickStepDb, submitChat],
+    [submitChat],
   );
 
   // Throttled live fader drag (~50ms); manual fader & master moves never create history/undo entries
@@ -1316,12 +1385,20 @@ export function useMixSession(): MixSessionController {
 
   const saveCustomGroup = useCallback((group: MixCustomGroup) => {
     const busIndex = selectedBusRef.current;
-    setCustomGroupsByBus((prev) => upsertCustomGroupForBus(prev, busIndex, group));
+    setCustomGroupsByBus((prev) => {
+      const next = upsertCustomGroupForBus(prev, busIndex, group);
+      customGroupsByBusRef.current = next;
+      return next;
+    });
   }, []);
 
   const deleteCustomGroup = useCallback((groupId: string) => {
     const busIndex = selectedBusRef.current;
-    setCustomGroupsByBus((prev) => deleteCustomGroupForBus(prev, busIndex, groupId));
+    setCustomGroupsByBus((prev) => {
+      const next = deleteCustomGroupForBus(prev, busIndex, groupId);
+      customGroupsByBusRef.current = next;
+      return next;
+    });
   }, []);
 
   const dragMaster = useCallback(
@@ -1385,27 +1462,54 @@ export function useMixSession(): MixSessionController {
       const busIndex = selectedBusRef.current;
       setBusy(true);
       try {
-        let res: MixActionResponse;
-        if (isDemoMode) {
-          res = demoEngineRef.current!.undo(busIndex, rollbackId);
-          if (res.snapshot) setSnapshot(res.snapshot);
-          if (res.history) setHistory(res.history);
-          persistDemo();
-        } else {
-          res = await sendWsAction((requestId) => ({
-            type: 'mix_undo',
-            requestId,
-            busIndex,
-            rollbackId,
-          }));
-        }
+        const busInfo = catalogRef.current.buses.find((b) => b.busIndex === busIndex);
+        const inferredForBus =
+          busIndex === selectedBusRef.current
+            ? inferredMeSourceIdsRef.current
+            : inferMeSourceIds(busInfo?.name ?? '', catalogRef.current.sources);
+
+        const result = await chatOrchestratorRef.current!.executeUndo(rollbackId, {
+          busIndex,
+          sources: catalogRef.current.sources,
+          prefs: prefsRef.current,
+          groupsByBus: customGroupsByBusRef.current,
+          inferredMeSourceIds: inferredForBus,
+          setPrefs: (next) => {
+            prefsRef.current = next;
+            setPrefs(next);
+          },
+          setGroupsByBus: (next) => {
+            customGroupsByBusRef.current = next;
+            setCustomGroupsByBus(next);
+          },
+          undoConsole: undoConsoleOnBackend,
+        });
+
         if (selectedBusRef.current !== busIndex) return;
-        setMessages((prev) => applyUndoResultToMessages(prev, busIndex, rollbackId, res));
+
+        if (result.kind === 'local_undone') {
+          setMessages((prev) => [
+            ...markMessageUndoneByRollbackId(prev, rollbackId),
+            result.message,
+          ]);
+          return;
+        }
+
+        if (result.kind === 'local_undo_error') {
+          setMessages((prev) =>
+            result.code === 'ALREADY_UNDONE'
+              ? markMessageUndoneByRollbackId(prev, rollbackId)
+              : [...prev, result.message],
+          );
+          return;
+        }
+
+        setMessages((prev) => applyUndoResultToMessages(prev, busIndex, rollbackId, result.response));
       } finally {
         setBusy(false);
       }
     },
-    [isDemoMode, persistDemo, sendWsAction],
+    [undoConsoleOnBackend],
   );
 
   const resetToSessionStart = useCallback(async () => {
@@ -1427,6 +1531,9 @@ export function useMixSession(): MixSessionController {
       }
       if (selectedBusRef.current !== busIndex) return;
       if (res.ok) {
+        if (res.historyEntry && res.historyEntry.changes.length > 0 && res.historyEntry.rollbackId) {
+          chatOrchestratorRef.current?.recordConsoleAction(busIndex, res.historyEntry.rollbackId);
+        }
         setMessages((prev) => [
           ...prev,
           {
@@ -1458,12 +1565,18 @@ export function useMixSession(): MixSessionController {
       } else {
         nextMap[busIndex] = sourceIds;
       }
-      return { ...prev, meMappingByBus: nextMap };
+      const next = { ...prev, meMappingByBus: nextMap };
+      prefsRef.current = next;
+      return next;
     });
   }, []);
 
   const setQuickStepDb = useCallback((quickStepDb: MixQuickStepDb) => {
-    setPrefs((prev) => ({ ...prev, quickStepDb }));
+    setPrefs((prev) => {
+      const next = { ...prev, quickStepDb };
+      prefsRef.current = next;
+      return next;
+    });
   }, []);
 
   const setAutoSendDictation = useCallback((autoSendDictation: boolean) => {
