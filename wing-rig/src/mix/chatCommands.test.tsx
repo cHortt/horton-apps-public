@@ -951,4 +951,95 @@ describe('/mix chat commands for Me channel and custom groups (Demo Mode & Core)
       'ch:24',
     ]);
   });
+  it('forwards mix-level add and remove phrasing to normal mix chat without editing groups', async () => {
+    const amounts = [
+      '2 dB', '2dB', '2.5 dB', '.5 dB', '+2 dB', '-2 dB', '−2 dB', '-2',
+      'two dB', 'two decibels', 'half a dB', 'another 2 dB', 'a couple of dB',
+      '10%', 'a little', 'a little bit', 'a touch', 'some', 'more volume',
+      'a little bit of volume',
+    ];
+    for (const withGroup of [false, true]) {
+      const h = createDemoChatHarness(3);
+      if (withGroup) {
+        h.saveGroupManual({ id: 'drums', name: 'Drums', col: 4, sourceIds: ['ch:1', 'ch:2', 'ch:7'] });
+      }
+      const before = structuredClone(h.groupsByBus);
+      const targets = withGroup ? ['Drums', 'the Drums group', 'Bass', 'the Missing group'] : ['Drums', 'Bass'];
+      for (const amount of amounts) {
+        for (const target of targets) {
+          for (const prompt of ['add ' + amount + ' to ' + target, 'remove ' + amount + ' from ' + target]) {
+            h.sendMixChatSpy.mockClear();
+            const result = await h.chat(prompt);
+            expect(result.kind, prompt).toBe('console_response');
+            expect(h.sendMixChatSpy, prompt).toHaveBeenCalledTimes(1);
+            expect(h.sendMixChatSpy.mock.calls[0][0].text, prompt).toBe(prompt);
+            expect(h.groupsByBus, prompt).toEqual(before);
+          }
+        }
+      }
+    }
+  });
+
+  it('forwards unmatched group-edit phrasing unless the request clearly mentions a group', async () => {
+    const h = createDemoChatHarness(3);
+    h.saveGroupManual({ id: 'drums', name: 'Drums', col: 4, sourceIds: ['ch:1', 'ch:2', 'ch:7'] });
+    const before = structuredClone(h.groupsByBus);
+
+    const fallback = [
+      'remove Percussion from Bass',
+      'add Percussion to Bass',
+      'add piano to my mix',
+      'remove click from my mix',
+      'add reverb to Bass',
+      'add Group Vocals to Bass',
+      'delete Bass',
+      'rename Bass to Low End',
+    ];
+    for (const prompt of fallback) {
+      h.sendMixChatSpy.mockClear();
+      const result = await h.chat(prompt);
+      expect(result.kind, prompt).toBe('console_response');
+      expect(h.sendMixChatSpy, prompt).toHaveBeenCalledTimes(1);
+      expect(h.sendMixChatSpy.mock.calls[0][0].text, prompt).toBe(prompt);
+    }
+    expect(h.groupsByBus).toEqual(before);
+
+    h.sendMixChatSpy.mockClear();
+    const explicit = [
+      'remove Percussion from the Missing group',
+      'remove Percussion from group Missing',
+      'add Percussion to the Missing group',
+      'add Percussion to group "Missing"',
+      'delete the Missing group',
+      'delete group Missing',
+      'rename the Missing group to Rhythm',
+    ];
+    for (const prompt of explicit) {
+      const result = await h.chat(prompt);
+      expect(result.kind, prompt).toBe('local_message');
+      if (result.kind === 'local_message') {
+        expect(result.message.error, prompt).toBe(true);
+        expect(result.message.text, prompt).toContain('No custom group matching');
+      }
+    }
+    expect(h.sendMixChatSpy).not.toHaveBeenCalled();
+    expect(h.groupsByBus).toEqual(before);
+  });
+
+  it('still removes and adds named and numbered channels in an existing group', async () => {
+    const h = createDemoChatHarness(3);
+    h.saveGroupManual({ id: 'drums', name: 'Drums', col: 4, sourceIds: ['ch:1', 'ch:2', 'ch:7'] });
+
+    const removed = await h.chat('remove Percussion from Drums');
+    expect(removed.kind).toBe('local_message');
+    expect(h.groups[0].sourceIds).toEqual(['ch:1', 'ch:2']);
+
+    await h.chat('add Percussion to Drums');
+    await h.chat('add BGV 1 and channel 27 to the Drums group');
+    expect(h.groups[0].sourceIds).toEqual(['ch:1', 'ch:2', 'ch:7', 'ch:20', 'ch:27']);
+
+    await h.chat('remove channel 27 from Drums');
+    expect(h.groups[0].sourceIds).toEqual(['ch:1', 'ch:2', 'ch:7', 'ch:20']);
+    expect(h.sendMixChatSpy).not.toHaveBeenCalled();
+  });
 });

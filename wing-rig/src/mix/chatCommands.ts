@@ -165,16 +165,42 @@ function isNumericLevelText(raw: string): boolean {
 }
 
 function isPureDeltaAmountText(raw: string): boolean {
-  const cleaned = raw.trim().toLowerCase();
+  const cleaned = raw.trim().toLowerCase().replace(/[−–—]/g, '-');
+  // Decibel and percentage amounts describe mix levels, not channel membership.
+  if (
+    /(?:^|[^a-z])(?:db|dbs|decibels?)(?![a-z])/.test(cleaned) ||
+    /(?:%|\bpercent\b)/.test(cleaned) ||
+    /^[+-]\s*(?:\d+(?:\.\d+)?|\.\d+)$/.test(cleaned) ||
+    /^\d*\.\d+$/.test(cleaned) ||
+    /^-?\s*(?:inf|infinity|∞)$/.test(cleaned)
+  ) {
+    return true;
+  }
+
+  // Qualitative amounts such as "a little bit", "some", or "more volume".
+  // Every word must be level-related so "some drums" still refers to channels.
+  const words = cleaned.split(/\s+/);
+  const levelWords = new Set([
+    'little', 'bit', 'touch', 'lot', 'hair', 'tad', 'some', 'more', 'less',
+    'volume', 'gain', 'level', 'levels', 'loudness', 'boost', 'nudge',
+    'half', 'couple', 'few',
+  ]);
+  const fillerWords = new Set([
+    'a', 'an', 'the', 'of', 'just', 'only', 'another', 'about', 'around',
+    'tiny', 'small', 'slight', 'slightly', 'extra', 'much', 'way',
+  ]);
   return (
-    /^[+-]?\s*\d+(?:\.\d+)?\s*db$/.test(cleaned) ||
-    /^(?:a\s+)?(?:little|bit|touch|lot|hair|tad)$/.test(cleaned)
+    words.some((w) => levelWords.has(w)) &&
+    words.every((w) => levelWords.has(w) || fillerWords.has(w))
   );
 }
 
-function isMixDestinationPhrase(raw: string): boolean {
-  const cleaned = normalizeMixText(raw);
-  return /^(?:my\s+)?(?:mix|ears|iem|monitors?|monitor\s+mix|bus\s*\d+)$/.test(cleaned);
+interface GroupEditFallback {
+  declined: boolean;
+}
+
+function mentionsGroup(text: string): boolean {
+  return /\bgroups?\b/i.test(text);
 }
 
 function arraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
@@ -627,6 +653,7 @@ function tryHandleSetMe(
 function tryHandleDeleteGroup(
   cleanedText: string,
   state: MixChatCommandState,
+  fallback?: GroupEditFallback,
 ): MixChatInterceptResult | null {
   let rawGroupTarget: string | null = null;
 
@@ -646,11 +673,16 @@ function tryHandleDeleteGroup(
   }
 
   if (!rawGroupTarget) return null;
+  if (!m1 && isPureDeltaAmountText(rawGroupTarget)) return null;
 
   const busGroups = state.groupsByBus[state.busIndex] ?? [];
   const matches = matchCustomGroups(rawGroupTarget, busGroups, { allowPartial: true });
 
   if (matches.length === 0) {
+    if (!mentionsGroup(cleanedText)) {
+      if (fallback) fallback.declined = true;
+      return null;
+    }
     return {
       kind: 'local_error',
       replyText: `No custom group matching "${stripOuterQuotes(rawGroupTarget)}" was found on Bus ${state.busIndex}.`,
@@ -699,6 +731,7 @@ function tryHandleDeleteGroup(
 function tryHandleRenameGroup(
   cleanedText: string,
   state: MixChatCommandState,
+  fallback?: GroupEditFallback,
 ): MixChatInterceptResult | null {
   const match =
     /^rename\s+(?:(?:the\s+)?group\s+|the\s+)?(.+?)(?:\s+group)?\s+to\s+(.+)$/i.exec(
@@ -719,6 +752,10 @@ function tryHandleRenameGroup(
   const matches = matchCustomGroups(rawOldTarget, busGroups, { allowPartial: true });
 
   if (matches.length === 0) {
+    if (!mentionsGroup(cleanedText.split(/\s+to\s+/i)[0])) {
+      if (fallback) fallback.declined = true;
+      return null;
+    }
     return {
       kind: 'local_error',
       replyText: `No custom group matching "${stripOuterQuotes(rawOldTarget)}" was found on Bus ${state.busIndex}.`,
@@ -787,6 +824,7 @@ function tryHandleRenameGroup(
 function tryHandleAddMembers(
   cleanedText: string,
   state: MixChatCommandState,
+  fallback?: GroupEditFallback,
 ): MixChatInterceptResult | null {
   const match =
     /^add\s+(.+?)\s+to\s+(?:the\s+)?(?:group\s+)?(.+?)(?:\s+group)?$/i.exec(cleanedText);
@@ -795,17 +833,18 @@ function tryHandleAddMembers(
   const rawMembers = match[1].trim();
   const rawGroupTarget = match[2].replace(/\s+group$/i, '').trim();
   if (!rawMembers || !rawGroupTarget) return null;
-  if (isPureDeltaAmountText(rawMembers)) return null;
+
+  if (isPureDeltaAmountText(rawMembers) || isPureDeltaAmountText(rawGroupTarget)) return null;
 
   const busGroups = state.groupsByBus[state.busIndex] ?? [];
   const matches = matchCustomGroups(rawGroupTarget, busGroups, { allowPartial: true });
 
-  // Preserve normal mix requests like "add piano to my mix" when no group matches that phrase
-  if (matches.length === 0 && isMixDestinationPhrase(rawGroupTarget)) {
-    return null;
-  }
-
   if (matches.length === 0) {
+    const destination = /^add\s+.+?\s+to\s+(.+)$/i.exec(cleanedText)?.[1] ?? '';
+    if (!mentionsGroup(destination)) {
+      if (fallback) fallback.declined = true;
+      return null;
+    }
     return {
       kind: 'local_error',
       replyText: `No custom group matching "${stripOuterQuotes(rawGroupTarget)}" was found on Bus ${state.busIndex}.`,
@@ -891,6 +930,7 @@ function tryHandleAddMembers(
 function tryHandleRemoveMembers(
   cleanedText: string,
   state: MixChatCommandState,
+  fallback?: GroupEditFallback,
 ): MixChatInterceptResult | null {
   const match =
     /^remove\s+(.+?)\s+from\s+(?:the\s+)?(?:group\s+)?(.+?)(?:\s+group)?$/i.exec(cleanedText);
@@ -900,14 +940,17 @@ function tryHandleRemoveMembers(
   const rawGroupTarget = match[2].replace(/\s+group$/i, '').trim();
   if (!rawMembers || !rawGroupTarget) return null;
 
+  if (isPureDeltaAmountText(rawMembers) || isPureDeltaAmountText(rawGroupTarget)) return null;
+
   const busGroups = state.groupsByBus[state.busIndex] ?? [];
   const matches = matchCustomGroups(rawGroupTarget, busGroups, { allowPartial: true });
 
-  if (matches.length === 0 && isMixDestinationPhrase(rawGroupTarget)) {
-    return null;
-  }
-
   if (matches.length === 0) {
+    const destination = /^remove\s+.+?\s+from\s+(.+)$/i.exec(cleanedText)?.[1] ?? '';
+    if (!mentionsGroup(destination)) {
+      if (fallback) fallback.declined = true;
+      return null;
+    }
     return {
       kind: 'local_error',
       replyText: `No custom group matching "${stripOuterQuotes(rawGroupTarget)}" was found on Bus ${state.busIndex}.`,
@@ -1476,25 +1519,42 @@ export function interceptMixChatCommand(
   const setMe = tryHandleSetMe(cleaned, state);
   if (setMe) return setMe;
 
+  // Level changes always use the mix path, never group membership editing.
+  const levelEdit =
+    /^add\s+(.+?)\s+to\s+(.+)$/i.exec(cleaned) ??
+    /^remove\s+(.+?)\s+from\s+(.+)$/i.exec(cleaned);
+  const isLevelChange = Boolean(
+    levelEdit &&
+      (isPureDeltaAmountText(levelEdit[1]) || isPureDeltaAmountText(levelEdit[2])),
+  );
+
   // 3. Edit / delete custom groups (checked before create so "add X to the Y group" never hits create)
-  const addMembers = tryHandleAddMembers(cleaned, state);
-  if (addMembers) return addMembers;
+  const fallback: GroupEditFallback = { declined: false };
+  if (!isLevelChange) {
+    for (const handler of [
+      tryHandleAddMembers,
+      tryHandleRemoveMembers,
+      tryHandleRenameGroup,
+      tryHandleDeleteGroup,
+    ]) {
+      const result = handler(cleaned, state, fallback);
+      if (result) return result;
+      if (fallback.declined) break;
+    }
 
-  const removeMembers = tryHandleRemoveMembers(cleaned, state);
-  if (removeMembers) return removeMembers;
-
-  const renameGroup = tryHandleRenameGroup(cleaned, state);
-  if (renameGroup) return renameGroup;
-
-  const deleteGroup = tryHandleDeleteGroup(cleaned, state);
-  if (deleteGroup) return deleteGroup;
-
-  // 4. Create custom group
-  const createGroup = tryHandleCreateGroup(cleaned, state);
-  if (createGroup) return createGroup;
+    // 4. Create custom group
+    if (!fallback.declined) {
+      const createGroup = tryHandleCreateGroup(cleaned, state);
+      if (createGroup) return createGroup;
+    }
+  }
 
   // 5. Translate custom-group mix adjustments into standard mix_chat clauses
-  return translateCustomGroupMixCommand(trimmed, state);
+  const translated = translateCustomGroupMixCommand(trimmed, state);
+  if ((isLevelChange || fallback.declined) && translated.kind === 'local_error') {
+    return { kind: 'passthrough' };
+  }
+  return translated;
 }
 
 /**
