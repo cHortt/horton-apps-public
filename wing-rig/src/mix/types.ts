@@ -189,8 +189,10 @@ export interface MixChatMessage {
   text: string;
   busIndex: number;
   changes?: MixChangeSummary[];
-  /** Rollback identifier for mix-changing console replies that support inline Undo */
+  /** Rollback identifier for mix-changing or local app-setting replies that support inline Undo */
   rollbackId?: string;
+  /** True when this bubble supports inline Undo even without console send changes (e.g. Me / custom group edits) */
+  canUndo?: boolean;
   /** True once this bubble's applied change has been undone */
   undone?: boolean;
   clarification?: {

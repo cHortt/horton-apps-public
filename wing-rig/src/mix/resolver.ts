@@ -14,7 +14,7 @@ import type {
   MixSourceInfo,
 } from './types';
 
-function normalizeText(input: string): string {
+export function normalizeMixText(input: string): string {
   return input
     .toLowerCase()
     .replace(/['’]/g, '')
@@ -22,6 +22,8 @@ function normalizeText(input: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+const normalizeText = normalizeMixText;
 
 /**
  * Alias definitions mapping spoken/typed stage shorthand to matching channel name patterns.
@@ -120,7 +122,7 @@ const SOURCE_ALIAS_RULES: Array<{
   },
   {
     terms: ['drums', 'drum', 'kit', 'drum kit'],
-    matchPatterns: [/\bdrum/, /\bkick\b/, /\bsnare\b/, /\boverhead\b/, /\bhi[\s-]?hat\b/, /\btom\b/],
+    matchPatterns: [/\bdrum/, /\bkit\b/, /\bkick\b/, /\bsnare\b/, /\boverhead\b/, /\bhi[\s-]?hat\b/, /\btom\b/],
     categoryLabel: 'drums',
   },
   {
@@ -160,7 +162,7 @@ const SOURCE_ALIAS_RULES: Array<{
   },
 ];
 
-interface LogicalSourceGroup {
+export interface LogicalSourceGroup {
   key: string;
   label: string;
   sources: MixSourceInfo[];
@@ -228,13 +230,22 @@ export function groupStereoPairs(sources: MixSourceInfo[]): LogicalSourceGroup[]
   return groups;
 }
 
-interface ParsedDirective {
+export interface ParsedMixDirective {
   kind: 'delta' | 'absolute' | 'mute' | 'unmute';
   deltaDb?: number;
   targetDb?: number;
   targetText: string;
   includeAllMatches: boolean;
   verbPhrase: string;
+}
+
+type ParsedDirective = ParsedMixDirective;
+
+export function parseMixDirectiveClause(
+  rawClause: string,
+  defaultStepDb: number,
+): ParsedMixDirective | null {
+  return parseSingleClause(rawClause, defaultStepDb);
 }
 
 function parseSingleClause(rawClause: string, defaultStepDb: number): ParsedDirective | null {
@@ -402,19 +413,47 @@ function parseSingleClause(rawClause: string, defaultStepDb: number): ParsedDire
   };
 }
 
-function resolveTargetGroups(
-  targetText: string,
-  ctx: MixIntentContext,
-): { groups: LogicalSourceGroup[]; categoryLabel: string; isMe?: boolean } {
-  const activeSources = ctx.sources.filter((s) => !s.isUnused);
-  const allSources = activeSources.length > 0 ? activeSources : ctx.sources;
+export interface SourceQueryMatch {
+  groups: LogicalSourceGroup[];
+  categoryLabel: string;
+  isMe?: boolean;
+  matchedBy: 'me' | 'direct' | 'exact' | 'alias' | 'token' | 'none';
+  aliasCategoryLabel?: string;
+}
+
+/**
+ * Shared channel & category matcher reused by both LocalRuleResolver and phone-local
+ * /mix chat commands (Me mapping, custom group creation/editing).
+ * Excludes unused channels except when referenced explicitly by direct index (e.g. "ch 14").
+ */
+export function resolveSourceQuery(
+  rawQuery: string,
+  sources: MixSourceInfo[],
+  options?: {
+    meSourceIds?: string[];
+    allowMe?: boolean;
+  },
+): SourceQueryMatch {
+  const targetText = normalizeText(rawQuery);
+  if (!targetText) {
+    return { groups: [], categoryLabel: '', matchedBy: 'none' };
+  }
+
+  const activeSources = sources.filter((s) => !s.isUnused);
+  const allSources = activeSources.length > 0 ? activeSources : sources;
   const groups = groupStereoPairs(allSources);
 
   // 1. "me" / "myself" / "my voice" / "my mic"
-  if (/^(me|myself|my\s+voice|my\s+mic|my\s+vocal|my\s+instrument)$/.test(targetText)) {
-    const meSet = new Set(ctx.meSourceIds);
-    const meGroups = groups.filter((g) => g.sources.some((s) => meSet.has(s.id)));
-    return { groups: meGroups, categoryLabel: 'Me', isMe: true };
+  if (
+    options?.allowMe !== false &&
+    /^(me|myself|my\s+voice|my\s+mic|my\s+vocal|my\s+instrument)$/.test(targetText)
+  ) {
+    const meSet = new Set(options?.meSourceIds ?? []);
+    let meGroups = groups.filter((g) => g.sources.some((s) => meSet.has(s.id)));
+    if (meGroups.length === 0 && meSet.size > 0) {
+      meGroups = groupStereoPairs(sources.filter((s) => meSet.has(s.id)));
+    }
+    return { groups: meGroups, categoryLabel: 'Me', isMe: true, matchedBy: 'me' };
   }
 
   // 2. Direct channel/aux reference: "ch 12", "channel 12", "aux 2"
@@ -423,11 +462,12 @@ function resolveTargetGroups(
     const kind = directIdxMatch[1] === 'aux' ? 'aux' : 'ch';
     const idx = Number.parseInt(directIdxMatch[2], 10);
     const id = `${kind}:${idx}`;
-    const matched = ctx.sources.find((s) => s.id === id);
+    const matched = sources.find((s) => s.id === id);
     if (matched) {
       return {
         groups: [{ key: matched.id, label: matched.name, sources: [matched] }],
         categoryLabel: matched.name,
+        matchedBy: 'direct',
       };
     }
   }
@@ -443,20 +483,10 @@ function resolveTargetGroups(
     );
   });
   if (exactMatches.length > 0) {
-    return { groups: exactMatches, categoryLabel: targetText };
+    return { groups: exactMatches, categoryLabel: targetText, matchedBy: 'exact' };
   }
 
-  // 4. Token-exact / substring match against channel labels (e.g. "bgv 1", "electric gtr 2", "keys l/r")
-  const tokens = targetText.split(' ').filter((t) => t.length > 0);
-  const tokenMatches = groups.filter((g) => {
-    const normLabel = normalizeText(g.label);
-    return tokens.every((tok) => normLabel.includes(tok));
-  });
-  if (tokenMatches.length === 1) {
-    return { groups: tokenMatches, categoryLabel: targetText };
-  }
-
-  // 5. Alias dictionary lookup (longest matching alias term wins)
+  // 4. Alias dictionary lookup (longest exact alias term wins)
   let bestAlias: (typeof SOURCE_ALIAS_RULES)[number] | null = null;
   let bestTermLen = 0;
   for (const rule of SOURCE_ALIAS_RULES) {
@@ -469,9 +499,7 @@ function resolveTargetGroups(
   }
 
   if (bestAlias) {
-    // Special preference: if the musician asked specifically for "piano" and there is a channel with "piano" or "keys",
-    // prefer an exact pattern hit before broader fallback patterns.
-    const matchedByPattern = groups.filter((g) => {
+    let matchedByPattern = groups.filter((g) => {
       const normLabel = normalizeText(g.label);
       return bestAlias!.matchPatterns.some((rx) => rx.test(normLabel));
     });
@@ -486,21 +514,55 @@ function resolveTargetGroups(
         (g) => !/\b(tracks?|backup|spare|alt)\b/i.test(g.label),
       );
       if (livePrimary.length > 0) {
-        return { groups: livePrimary, categoryLabel: bestAlias.categoryLabel };
+        matchedByPattern = livePrimary;
+      }
+    }
+
+    // If the musician didn't ask for talkback, prefer instrument/vocal channels over talkback mics (e.g. "Drums TB")
+    if (
+      matchedByPattern.length > 1 &&
+      bestAlias.categoryLabel !== 'talkback' &&
+      !/\b(tb|talkback|comms)\b/.test(targetText)
+    ) {
+      const nonTalkback = matchedByPattern.filter(
+        (g) => !/\b(tb|talkback)\b/i.test(g.label),
+      );
+      if (nonTalkback.length > 0) {
+        matchedByPattern = nonTalkback;
       }
     }
 
     if (matchedByPattern.length > 0) {
-      return { groups: matchedByPattern, categoryLabel: bestAlias.categoryLabel };
+      return {
+        groups: matchedByPattern,
+        categoryLabel: bestAlias.categoryLabel,
+        matchedBy: 'alias',
+        aliasCategoryLabel: bestAlias.categoryLabel,
+      };
     }
   }
 
-  // 6. Fallback to multi-hit token matches if any
+  // 5. Token-exact / substring match against channel labels (e.g. "bgv 1", "electric gtr 2", "keys l/r")
+  const tokens = targetText.split(' ').filter((t) => t.length > 0);
+  const tokenMatches = groups.filter((g) => {
+    const normLabel = normalizeText(g.label);
+    return tokens.every((tok) => normLabel.includes(tok));
+  });
   if (tokenMatches.length > 0) {
-    return { groups: tokenMatches, categoryLabel: targetText };
+    return { groups: tokenMatches, categoryLabel: targetText, matchedBy: 'token' };
   }
 
-  return { groups: [], categoryLabel: targetText };
+  return { groups: [], categoryLabel: targetText, matchedBy: 'none' };
+}
+
+function resolveTargetGroups(
+  targetText: string,
+  ctx: MixIntentContext,
+): { groups: LogicalSourceGroup[]; categoryLabel: string; isMe?: boolean } {
+  return resolveSourceQuery(targetText, ctx.sources, {
+    meSourceIds: ctx.meSourceIds,
+    allowMe: true,
+  });
 }
 
 function buildClarificationPrompt(
@@ -629,6 +691,14 @@ export function enforceIntentSafetyCaps(
   };
 }
 
+const TYPED_UNDO_RE =
+  /^(undo(\s+(that|last|it|my\s+last(\s+change)?))?|never\s*mind|go\s+back|revert(\s+that)?)$/;
+
+export function isTypedUndoRequest(rawText: string): boolean {
+  const norm = normalizeText(rawText);
+  return Boolean(norm) && TYPED_UNDO_RE.test(norm);
+}
+
 /**
  * Deterministic ~1 ms local rule-based resolver for stage IEM requests.
  * Supports source aliases, stereo pairs, ±1/±2/±4 dB steps, ±6 dB per-request cap,
@@ -649,11 +719,7 @@ export class LocalRuleResolver implements MixIntentResolver {
     }
 
     // 1. Undo command
-    if (
-      /^(undo(\s+(that|last|it|my\s+last(\s+change)?))?|never\s*mind|go\s+back|revert(\s+that)?)$/.test(
-        norm,
-      )
-    ) {
+    if (TYPED_UNDO_RE.test(norm)) {
       return {
         status: 'resolved',
         actions: [{ type: 'undo' }],
