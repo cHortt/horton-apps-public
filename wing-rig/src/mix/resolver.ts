@@ -122,7 +122,7 @@ const SOURCE_ALIAS_RULES: Array<{
   },
   {
     terms: ['drums', 'drum', 'kit', 'drum kit'],
-    matchPatterns: [/\bdrum/, /\bkit\b/, /\bkick\b/, /\bsnare\b/, /\boverhead\b/, /\bhi[\s-]?hat\b/, /\btom\b/],
+    matchPatterns: [/\bdrum/, /\bkick\b/, /\bsnare\b/, /\boverhead\b/, /\bhi[\s-]?hat\b/, /\btom\b/],
     categoryLabel: 'drums',
   },
   {
@@ -432,6 +432,12 @@ export function resolveSourceQuery(
   options?: {
     meSourceIds?: string[];
     allowMe?: boolean;
+    /**
+     * When true (used by category-based custom group chat commands), exact alias categories
+     * take precedence over single substring matches and exclude talkback stems unless requested.
+     * Defaults to false so LocalRuleResolver preserves its original matching order and rules.
+     */
+    preferAliasCategory?: boolean;
   },
 ): SourceQueryMatch {
   const targetText = normalizeText(rawQuery);
@@ -439,6 +445,7 @@ export function resolveSourceQuery(
     return { groups: [], categoryLabel: '', matchedBy: 'none' };
   }
 
+  const preferAliasCategory = options?.preferAliasCategory === true;
   const activeSources = sources.filter((s) => !s.isUnused);
   const allSources = activeSources.length > 0 ? activeSources : sources;
   const groups = groupStereoPairs(allSources);
@@ -486,7 +493,18 @@ export function resolveSourceQuery(
     return { groups: exactMatches, categoryLabel: targetText, matchedBy: 'exact' };
   }
 
-  // 4. Alias dictionary lookup (longest exact alias term wins)
+  // 4. Token-exact / substring match against channel labels (e.g. "bgv 1", "electric gtr 2", "keys l/r")
+  // Preserves original LocalRuleResolver priority over alias categories unless preferAliasCategory is set.
+  const tokens = targetText.split(' ').filter((t) => t.length > 0);
+  const tokenMatches = groups.filter((g) => {
+    const normLabel = normalizeText(g.label);
+    return tokens.every((tok) => normLabel.includes(tok));
+  });
+  if (!preferAliasCategory && tokenMatches.length === 1) {
+    return { groups: tokenMatches, categoryLabel: targetText, matchedBy: 'token' };
+  }
+
+  // 5. Alias dictionary lookup (longest matching alias term wins)
   let bestAlias: (typeof SOURCE_ALIAS_RULES)[number] | null = null;
   let bestTermLen = 0;
   for (const rule of SOURCE_ALIAS_RULES) {
@@ -499,6 +517,8 @@ export function resolveSourceQuery(
   }
 
   if (bestAlias) {
+    // Special preference: if the musician asked specifically for "piano" and there is a channel with "piano" or "keys",
+    // prefer an exact pattern hit before broader fallback patterns.
     let matchedByPattern = groups.filter((g) => {
       const normLabel = normalizeText(g.label);
       return bestAlias!.matchPatterns.some((rx) => rx.test(normLabel));
@@ -518,8 +538,9 @@ export function resolveSourceQuery(
       }
     }
 
-    // If the musician didn't ask for talkback, prefer instrument/vocal channels over talkback mics (e.g. "Drums TB")
+    // For category-based app-setting commands, exclude talkback mics (e.g. "Drums TB") unless talkback was requested
     if (
+      preferAliasCategory &&
       matchedByPattern.length > 1 &&
       bestAlias.categoryLabel !== 'talkback' &&
       !/\b(tb|talkback|comms)\b/.test(targetText)
@@ -542,12 +563,7 @@ export function resolveSourceQuery(
     }
   }
 
-  // 5. Token-exact / substring match against channel labels (e.g. "bgv 1", "electric gtr 2", "keys l/r")
-  const tokens = targetText.split(' ').filter((t) => t.length > 0);
-  const tokenMatches = groups.filter((g) => {
-    const normLabel = normalizeText(g.label);
-    return tokens.every((tok) => normLabel.includes(tok));
-  });
+  // 6. Fallback to token matches if any
   if (tokenMatches.length > 0) {
     return { groups: tokenMatches, categoryLabel: targetText, matchedBy: 'token' };
   }

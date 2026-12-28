@@ -427,7 +427,10 @@ function resolveChannelList(
       return { status: 'not_found', missingItem: item.rawItem };
     }
 
-    const match = resolveSourceQuery(item.queryText, sources, { allowMe: false });
+    const match = resolveSourceQuery(item.queryText, sources, {
+      allowMe: false,
+      preferAliasCategory: mode === 'group_members',
+    });
     if (match.groups.length === 0) {
       return { status: 'not_found', missingItem: item.rawItem };
     }

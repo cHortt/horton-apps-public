@@ -24,8 +24,16 @@ import {
   readMixPreferences,
   writeMixPreferences,
 } from './preferences';
+import { LocalRuleResolver } from './resolver';
 import { MIX_EAR_SAFETY_MAX_DB, MIX_MAX_REQUEST_DELTA_DB } from './sandbox';
-import type { MixActionResponse, MixChatMessage, MixCustomGroup, MixOrigin, MixPreferences } from './types';
+import type {
+  MixActionResponse,
+  MixChatMessage,
+  MixCustomGroup,
+  MixOrigin,
+  MixPreferences,
+  MixSourceInfo,
+} from './types';
 import type { MixSessionController } from './useMixSession';
 
 function createMemoryLocalStorage(): Storage {
@@ -881,5 +889,66 @@ describe('/mix chat commands for Me channel and custom groups (Demo Mode & Core)
     // Verify storage key prefixes remain isolated under wing-rig:
     expect(STORAGE_KEY_MIX_PREFS).toBe('wing-rig:mix:prefs:v1');
     expect(STORAGE_KEY_MIX_GROUPS).toBe('wing-rig:mix:groups:v1');
+  });
+
+  it('preserves LocalRuleResolver single-token priority over alias categories for existing mix commands ("less vocal", "less ambient", "less piano")', async () => {
+    const h = createDemoChatHarness(3);
+
+    // Demo "less vocal" resolves directly to the single token match Lead Vocal (ch:19) without ambiguity
+    const leadBefore = h.snapshot.sends['ch:19'].levelDb;
+    const vocalRes = await h.chat('less vocal');
+    expect(vocalRes.kind).toBe('console_response');
+    if (vocalRes.kind !== 'console_response') throw new Error('expected console_response');
+    expect(vocalRes.response.resolveResult?.status).toBe('resolved');
+    expect(vocalRes.response.historyEntry?.changes.map((c) => c.sourceId)).toEqual(['ch:19']);
+    expect(h.snapshot.sends['ch:19'].levelDb).toBeCloseTo(leadBefore - 2, 1);
+
+    // Demo "less ambient" resolves directly to the single token match Ambient Mics (aux:4) without ambiguity
+    const ambientBefore = h.snapshot.sends['aux:4'].levelDb;
+    const ambientRes = await h.chat('less ambient');
+    expect(ambientRes.kind).toBe('console_response');
+    if (ambientRes.kind !== 'console_response') throw new Error('expected console_response');
+    expect(ambientRes.response.resolveResult?.status).toBe('resolved');
+    expect(ambientRes.response.historyEntry?.changes.map((c) => c.sourceId)).toEqual(['aux:4']);
+    expect(h.snapshot.sends['aux:4'].levelDb).toBeCloseTo(ambientBefore - 2, 1);
+
+    // With Grand Piano and Keys, "less piano" resolves directly to Grand Piano (single token match) without ambiguity
+    const resolver = new LocalRuleResolver();
+    const customSources: MixSourceInfo[] = [
+      { id: 'ch:1', kind: 'ch', index: 1, name: 'Grand Piano', col: 12, icon: 401, isUnused: false },
+      { id: 'ch:2', kind: 'ch', index: 2, name: 'Keys', col: 12, icon: 401, isUnused: false },
+    ];
+    const pianoRes = await resolver.resolve('less piano', {
+      busIndex: 3,
+      busName: 'Keys',
+      sources: customSources,
+      sends: {
+        'ch:1': { sourceId: 'ch:1', kind: 'ch', index: 1, levelDb: -6, on: true, pan: 0, mode: 'PRE' },
+        'ch:2': { sourceId: 'ch:2', kind: 'ch', index: 2, levelDb: -6, on: true, pan: 0, mode: 'PRE' },
+      },
+      meSourceIds: ['ch:1'],
+      stepSizeDb: 2,
+    });
+    expect(pianoRes.status).toBe('resolved');
+    if (pianoRes.status === 'resolved') {
+      expect(pianoRes.actions).toHaveLength(1);
+      expect(pianoRes.actions[0]).toMatchObject({
+        type: 'set_send',
+        sourceId: 'ch:1',
+        levelDb: -8,
+      });
+    }
+
+    // Meanwhile, category-based group creation still selects the entire category via preferAliasCategory
+    const createVocals = await h.chat('create a group with all the vocals');
+    expect(createVocals.kind).toBe('local_message');
+    expect(h.groups.find((g) => g.name === 'Vocals')?.sourceIds).toEqual([
+      'ch:19',
+      'ch:20',
+      'ch:21',
+      'ch:22',
+      'ch:23',
+      'ch:24',
+    ]);
   });
 });
