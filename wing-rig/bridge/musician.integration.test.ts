@@ -27,7 +27,11 @@ function makeTestMixPrefs(selectedBusIndex: number): MixPreferences {
     demoModeOverride: 'off',
   };
 }
-import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from '../src/mix/wsProtocol';
+import {
+  buildMixBridgeWsUrl,
+  extractMixMeterStagesFromMessage,
+  extractMixMetersFromMessage,
+} from '../src/mix/wsProtocol';
 import { MockWingServer } from './simulator/mockWingServer';
 import { SIMULATOR_DEV_BEARER } from './security/agentAuth';
 import { WingBridgeServer, buildSimulatedFohSnapJson } from './server';
@@ -793,7 +797,7 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
     );
     const mixMeters = await mus3A.waitFor((m) => m.type === 'mix_meters', 5000);
 
-    // Verify operator receives full dual-console meters unchanged, and legacy client helper still parses it safely
+    // Verify operator receives full dual-console meters unchanged, and legacy client helpers still parse it safely
     expect(opMeters.type).toBe('meters');
     if (opMeters.type === 'meters') {
       const stageOp = opMeters.consoles.find((c) => c.consoleNodeId === 'stage-wing')!;
@@ -803,23 +807,70 @@ describe('Phase 3 Musician /mix Bridge Integration', () => {
       const parsedFromLegacy = extractMixMetersFromMessage(opMeters);
       expect(parsedFromLegacy).not.toBeNull();
       expect(parsedFromLegacy!['ch:1']).toBeTypeOf('number');
+      const parsedStagesFromLegacy = extractMixMeterStagesFromMessage(opMeters);
+      expect(parsedStagesFromLegacy).not.toBeNull();
+      expect(parsedStagesFromLegacy!.postFaderBySourceId['ch:1']).toBeTypeOf('number');
     }
 
-    // Verify musician receives ONLY trimmed ch/aux preFaderDb from monitor console
+    // Verify musician receives ONLY trimmed ch/aux preFaderDb + postFaderDb from monitor console
     expect(mixMeters.type).toBe('mix_meters');
     if (mixMeters.type === 'mix_meters') {
       expect(mixMeters.consoleNodeId).toBe('stage-wing');
       expect(mixMeters.readings.length).toBeGreaterThan(0);
+      expect(mixMeters.readings.some((r) => r.kind === 'ch')).toBe(true);
+      expect(mixMeters.readings.some((r) => r.kind === 'aux')).toBe(true);
       for (const r of mixMeters.readings) {
         expect(['ch', 'aux']).toContain(r.kind);
-        expect(Object.keys(r).sort()).toEqual(['index', 'kind', 'preFaderDb']);
+        expect(Object.keys(r).sort()).toEqual(['index', 'kind', 'postFaderDb', 'preFaderDb']);
+        expect(r.postFaderDb).toBeTypeOf('number');
+        expect(Math.round(r.preFaderDb * 10) / 10).toBe(r.preFaderDb);
+        expect(Math.round(r.postFaderDb! * 10) / 10).toBe(r.postFaderDb);
       }
       const parsedFromTrimmed = extractMixMetersFromMessage(mixMeters);
       expect(parsedFromTrimmed).not.toBeNull();
       expect(parsedFromTrimmed!['ch:1']).toBeTypeOf('number');
+      const parsedStages = extractMixMeterStagesFromMessage(mixMeters);
+      expect(parsedStages).not.toBeNull();
+      expect(parsedStages!.preFaderBySourceId['ch:1']).toBeTypeOf('number');
+      expect(parsedStages!.postFaderBySourceId['ch:1']).toBeTypeOf('number');
     }
 
+    // Unsubscribe operator first to also verify the musician-only getMixInputMeters path
+    // and confirm postFaderDb drops to -90 when the channel is muted on the monitor desk
     operatorWs.ws.send(JSON.stringify({ type: 'unsubscribe_meters' }));
+    operatorWs.ws.send(
+      JSON.stringify({
+        type: 'sim_mutate',
+        consoleNodeId: 'stage-wing',
+        path: 'ch.1.mute',
+        value: true,
+      }),
+    );
+    const mutedMixMeters = await mus3A.waitFor(
+      (m) =>
+        m.type === 'mix_meters' &&
+        m.readings.some(
+          (r) => r.kind === 'ch' && r.index === 1 && r.preFaderDb > -60 && r.postFaderDb === -90,
+        ),
+      5000,
+    );
+    expect(mutedMixMeters.type).toBe('mix_meters');
+    if (mutedMixMeters.type === 'mix_meters') {
+      expect(mutedMixMeters.consoleNodeId).toBe('stage-wing');
+      for (const r of mutedMixMeters.readings) {
+        expect(['ch', 'aux']).toContain(r.kind);
+        expect(Object.keys(r).sort()).toEqual(['index', 'kind', 'postFaderDb', 'preFaderDb']);
+      }
+    }
+
+    operatorWs.ws.send(
+      JSON.stringify({
+        type: 'sim_mutate',
+        consoleNodeId: 'stage-wing',
+        path: 'ch.1.mute',
+        value: false,
+      }),
+    );
     mus3A.ws.send(JSON.stringify({ type: 'unsubscribe_meters' }));
 
     // 4. Shared bus sync + other-bus isolation + no global audit leak
