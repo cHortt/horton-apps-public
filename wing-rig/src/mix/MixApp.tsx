@@ -202,6 +202,7 @@ export function MixAppShell({ session }: { session: MixSessionController }) {
           sources={session.catalog.sources}
           snapshot={session.snapshot}
           metersBySourceId={session.metersBySourceId}
+          postFaderMetersBySourceId={session.postFaderMetersBySourceId}
           connectionStatus={session.connectionStatus}
           effectiveMeSourceIds={session.effectiveMeSourceIds}
           hideUnusedChannels={session.prefs.hideUnusedChannels}

@@ -176,3 +176,78 @@
   }
 }
 
+/* Channel strip overlay meter: pre-fader at 25% opacity, post-send solid at 100% on top */
+.mix-channel-meter {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  width: 8px;
+  margin: 4px 0;
+  min-height: 0;
+}
+
+.mix-channel-meter-clip {
+  width: 100%;
+  height: 5px;
+  flex: none;
+  margin-bottom: 5px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.mix-channel-meter-clip-on {
+  background: #ff3b30;
+  box-shadow: 0 0 7px 1px rgba(255, 59, 48, 0.75);
+}
+
+.mix-channel-meter-track {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.9);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  container-type: size;
+}
+
+.mix-channel-meter-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background-image: linear-gradient(
+    to top,
+    #16a34a 0%,
+    #22c55e 65%,
+    #4ade80 87%,
+    #eab308 94%,
+    #ef4444 100%
+  );
+  background-size: 100% 100cqh;
+  background-position: left bottom;
+  background-repeat: no-repeat;
+}
+
+.mix-channel-meter-pre {
+  opacity: 0.25;
+}
+
+.mix-channel-meter-post {
+  opacity: 1;
+}
+
+.mix-channel-meter-boost-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: var(--mix-meter-pre);
+  height: 2px;
+  background: #09090d;
+  z-index: 2;
+}
+

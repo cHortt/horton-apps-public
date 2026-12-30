@@ -209,6 +209,8 @@ export interface MixMeterReading {
   index: number;
   /** Short-window pre-fader peak level in dBFS (floor -90) */
   preFaderDb: number;
+  /** Optional short-window post-fader peak level in dBFS (floor -90); absent on older bridges */
+  postFaderDb?: number;
 }
 
 export type BridgeControlMode = 'read-only' | 'rehearsal' | 'service-lock';

@@ -24,6 +24,7 @@ import type {
   MixSourceInfo,
 } from '../types';
 import { formatMixDb, formatStripDb, getWingStageColor } from '../wingColors';
+import { ChannelMeter } from './ChannelMeter';
 import {
   ChannelConfigPopover,
   type ChannelConfigAnchor,
@@ -45,6 +46,7 @@ export interface LiveFaderMixerProps {
   sources: MixSourceInfo[];
   snapshot: MixBusSnapshot;
   metersBySourceId: Record<string, number>;
+  postFaderMetersBySourceId?: Record<string, number>;
   connectionStatus: MixConnectionStatus;
   effectiveMeSourceIds: string[];
   hideUnusedChannels: boolean;
@@ -68,16 +70,11 @@ export interface LiveFaderMixerProps {
   onCommitMaster: (levelDb: number) => Promise<void>;
 }
 
-function meterDbToHeightPct(db: number | undefined): number {
-  if (typeof db !== 'number' || !Number.isFinite(db) || db <= -60) return 0;
-  if (db >= 0) return 100;
-  return Math.round(Math.pow((db + 60) / 60, 1.25) * 100);
-}
-
 interface FaderStripProps {
   source: MixSourceInfo;
   send: MixSendState;
-  meterDb?: number;
+  preFaderDb?: number;
+  postFaderDb?: number;
   isMe: boolean;
   isConfigOpen: boolean;
   onOpenConfig: (sourceId: string, anchorEl: HTMLElement) => void;
@@ -192,7 +189,8 @@ export function ChannelStripConfigTrigger({
 function FaderStrip({
   source,
   send,
-  meterDb,
+  preFaderDb,
+  postFaderDb,
   isMe,
   isConfigOpen,
   onOpenConfig,
@@ -212,7 +210,6 @@ function FaderStrip({
 
   const color = getWingStageColor(source.col);
   const faderPos = sendDbToFaderPosition(send.levelDb);
-  const meterPct = meterDbToHeightPct(meterDb);
   const unityPos = sendDbToFaderPosition(0);
 
   // Cap-only drag: the level follows the finger's vertical delta from where the cap was grabbed,
@@ -407,22 +404,13 @@ function FaderStrip({
           </div>
         </div>
 
-        {/* Thin live green signal meter bar alongside */}
-        <div
-          aria-hidden="true"
-          className="relative my-1 w-1.5 overflow-hidden rounded-full bg-zinc-900/90 ring-1 ring-white/6"
-        >
-          <div
-            className="absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-100"
-            style={{
-              height: `${meterPct}%`,
-              background:
-                meterPct > 92
-                  ? 'linear-gradient(to top, #22c55e 0%, #eab308 78%, #ef4444 100%)'
-                  : 'linear-gradient(to top, #16a34a 0%, #22c55e 75%, #4ade80 100%)',
-            }}
-          />
-        </div>
+        {/* Pre-fader + post-send overlay signal meter alongside fader */}
+        <ChannelMeter
+          sourceId={source.id}
+          preFaderDb={preFaderDb}
+          postFaderDb={postFaderDb}
+          send={send}
+        />
       </div>
 
       {/* Subtle ON toggle pill at bottom */}
@@ -1085,6 +1073,8 @@ export function LiveFaderMixerView({
   groups,
   snapshot,
   metersBySourceId,
+  postFaderMetersBySourceId,
+  connectionStatus,
   meSet,
   activeView,
   scrollRatio,
@@ -1314,12 +1304,19 @@ export function LiveFaderMixerView({
                       pan: 0,
                       mode: 'PRE',
                     };
+                    const preFaderDb = metersBySourceId[src.id];
+                    const postFaderDb = postFaderMetersBySourceId
+                      ? postFaderMetersBySourceId[src.id]
+                      : connectionStatus === 'demo'
+                        ? preFaderDb
+                        : undefined;
                     return (
                       <FaderStrip
                         key={src.id}
                         source={src}
                         send={send}
-                        meterDb={metersBySourceId[src.id]}
+                        preFaderDb={preFaderDb}
+                        postFaderDb={postFaderDb}
                         isMe={meSet.has(src.id)}
                         isConfigOpen={activeConfigSourceId === src.id}
                         onOpenConfig={onOpenChannelConfig}

@@ -1181,11 +1181,12 @@ export class WingBridgeServer {
                 kind: r.kind,
                 index: r.index,
                 preFaderDb: r.preFaderDb,
+                postFaderDb: r.postFaderDb,
               });
             }
           }
         } else {
-          const trimmed = monitorRuntime.client.getPreFaderInputMeters({ windowMs: 250 });
+          const trimmed = monitorRuntime.client.getMixInputMeters({ windowMs: 250 });
           timestamp = trimmed.timestamp;
           readings = trimmed.readings;
         }

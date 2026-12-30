@@ -45,7 +45,11 @@ import {
   getWingStageColor,
   resolveWingIconKind,
 } from './wingColors';
-import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from './useMixSession';
+import {
+  buildMixBridgeWsUrl,
+  extractMixMeterStagesFromMessage,
+  extractMixMetersFromMessage,
+} from './useMixSession';
 import type { BridgeServerMessage } from '../schema/live';
 import type { MixIntentContext, MixSendState, MixSourceInfo } from './types';
 
@@ -690,6 +694,39 @@ describe('Musician WebSocket Handshake & Legacy Meter Compatibility', () => {
       consoles: [legacyFullMsg.consoles[0]],
     };
     expect(extractMixMetersFromMessage(legacyFohOnly)).toBeNull();
+    expect(extractMixMeterStagesFromMessage(legacyFohOnly)).toBeNull();
+
+    // New bridge mix_meters carries optional postFaderDb alongside preFaderDb
+    const trimmedWithPost: BridgeServerMessage = {
+      type: 'mix_meters',
+      consoleNodeId: 'stage-wing',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      readings: [
+        { kind: 'ch', index: 1, preFaderDb: -18.5, postFaderDb: -21.2 },
+        { kind: 'aux', index: 2, preFaderDb: -24.0, postFaderDb: -90 },
+      ],
+    };
+    expect(extractMixMeterStagesFromMessage(trimmedWithPost)).toEqual({
+      preFaderBySourceId: { 'ch:1': -18.5, 'aux:2': -24.0 },
+      postFaderBySourceId: { 'ch:1': -21.2, 'aux:2': -90 },
+    });
+    // Older phone clients calling extractMixMetersFromMessage still work cleanly
+    expect(extractMixMetersFromMessage(trimmedWithPost)).toEqual({
+      'ch:1': -18.5,
+      'aux:2': -24.0,
+    });
+
+    // Older bridge mix_meters without postFaderDb leaves postFaderBySourceId empty
+    expect(extractMixMeterStagesFromMessage(trimmedMsg)).toEqual({
+      preFaderBySourceId: { 'ch:1': -18.5, 'aux:2': -24.0 },
+      postFaderBySourceId: {},
+    });
+
+    // Legacy full meters also yields postFaderDb for ch/aux (still ignoring bus/main/mtx and FOH)
+    expect(extractMixMeterStagesFromMessage(legacyFullMsg)).toEqual({
+      preFaderBySourceId: { 'ch:5': -14.2, 'aux:1': -23.5 },
+      postFaderBySourceId: { 'ch:5': -16, 'aux:1': -25 },
+    });
   });
 });
 

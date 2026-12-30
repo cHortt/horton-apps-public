@@ -609,10 +609,11 @@ export class WingTcpClient extends EventEmitter {
   }
 
   /**
-   * Computes trimmed pre-fader input meters (`ch` & `aux` only) for musician `/mix` clients,
-   * avoiding RMS/post-fader/bus/main/mtx computations when only musicians subscribe.
+   * Computes trimmed input meters (`ch` & `aux` only) for musician `/mix` clients,
+   * carrying short-window pre-fader and post-fader peaks while avoiding RMS/stage/bus/main/mtx
+   * computations when only musicians subscribe.
    */
-  getPreFaderInputMeters(options?: {
+  getMixInputMeters(options?: {
     windowMs?: number;
     nowMs?: number;
     minSeq?: number;
@@ -630,24 +631,29 @@ export class WingTcpClient extends EventEmitter {
       const meta = this.meterMeta.get(key);
       if (!meta || (meta.kind !== 'ch' && meta.kind !== 'aux')) continue;
 
-      let peak = WING_METER_FLOOR_DB;
+      let prePeak = WING_METER_FLOOR_DB;
+      let postPeak = WING_METER_FLOOR_DB;
       let matchedAny = false;
       for (let i = 0; i < samples.length; i += 1) {
         const s = samples[i];
         if (s.tsMs >= cutoff && s.seq >= minSeq) {
           matchedAny = true;
-          if (s.preFaderDb > peak) peak = s.preFaderDb;
+          if (s.preFaderDb > prePeak) prePeak = s.preFaderDb;
+          if (s.postFaderDb > postPeak) postPeak = s.postFaderDb;
         }
       }
       if (!matchedAny) {
         if (minSeq > 0 || samples.length === 0) continue;
-        peak = samples[samples.length - 1].preFaderDb;
+        const latest = samples[samples.length - 1];
+        prePeak = latest.preFaderDb;
+        postPeak = latest.postFaderDb;
       }
 
       readings.push({
         kind: meta.kind,
         index: meta.index,
-        preFaderDb: roundDb(peak),
+        preFaderDb: roundDb(prePeak),
+        postFaderDb: roundDb(postPeak),
       });
     }
 

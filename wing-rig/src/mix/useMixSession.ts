@@ -75,6 +75,7 @@ export interface MixSessionController {
   history: MixHistoryEntry[];
   messages: MixChatMessage[];
   metersBySourceId: Record<string, number>;
+  postFaderMetersBySourceId?: Record<string, number>;
   prefs: MixPreferences;
   inferredMeSourceIds: string[];
   effectiveMeSourceIds: string[];
@@ -112,8 +113,16 @@ export interface MixSessionController {
   setMetersActive: (active: boolean) => void;
 }
 
-import { buildMixBridgeWsUrl, extractMixMetersFromMessage } from './wsProtocol';
-export { buildMixBridgeWsUrl, extractMixMetersFromMessage };
+import {
+  buildMixBridgeWsUrl,
+  extractMixMeterStagesFromMessage,
+  extractMixMetersFromMessage,
+} from './wsProtocol';
+export {
+  buildMixBridgeWsUrl,
+  extractMixMeterStagesFromMessage,
+  extractMixMetersFromMessage,
+};
 
 export function markMessageUndoneByRollbackId(
   messages: MixChatMessage[],
@@ -336,6 +345,9 @@ export function useMixSession(): MixSessionController {
     demoEngineRef.current!.getBusHistory(prefs.selectedBusIndex),
   );
   const [metersBySourceId, setMetersBySourceId] = useState<Record<string, number>>({});
+  const [postFaderMetersBySourceId, setPostFaderMetersBySourceId] = useState<
+    Record<string, number>
+  >({});
   const [metersActive, setMetersActive] = useState(false);
 
   const activeBus = useMemo<MixBusInfo>(() => {
@@ -642,9 +654,10 @@ export function useMixSession(): MixSessionController {
       }
 
       if (msg.type === 'mix_meters' || msg.type === 'meters') {
-        const nextMeters = extractMixMetersFromMessage(msg);
+        const nextMeters = extractMixMeterStagesFromMessage(msg);
         if (nextMeters) {
-          setMetersBySourceId(nextMeters);
+          setMetersBySourceId(nextMeters.preFaderBySourceId);
+          setPostFaderMetersBySourceId(nextMeters.postFaderBySourceId);
         }
       }
     });
@@ -705,13 +718,17 @@ export function useMixSession(): MixSessionController {
 
     if (isDemoMode) {
       const tick = () => {
-        setMetersBySourceId(sampleDemoMeters(catalog.sources, Date.now()));
+        const sampled = sampleDemoMeters(catalog.sources, Date.now());
+        setMetersBySourceId(sampled);
+        setPostFaderMetersBySourceId(sampled);
       };
       tick();
       const timer = setInterval(tick, 110);
       return () => clearInterval(timer);
     }
 
+    setMetersBySourceId({});
+    setPostFaderMetersBySourceId({});
     sendWs({ type: 'subscribe_meters', intervalMs: 100 });
     return () => {
       sendWs({ type: 'unsubscribe_meters' });
@@ -1632,6 +1649,7 @@ export function useMixSession(): MixSessionController {
     history,
     messages,
     metersBySourceId,
+    postFaderMetersBySourceId,
     prefs,
     inferredMeSourceIds,
     effectiveMeSourceIds,
